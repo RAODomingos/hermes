@@ -1,0 +1,157 @@
+@import "tailwindcss/theme";
+@import "tailwindcss/utilities";
+
+/* Complementos para o template Chatvia */
+html, body, #app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bs-sidebar-sub-bg, #f5f7fb);
+}
+
+/* Side menu hover/active igual Chatvia */
+.side-menu-nav .nav-item .nav-link {
+  color: #878a92;
+  background-color: transparent;
+  border-radius: 8px;
+}
+.side-menu-nav .nav-item .nav-link:hover,
+.side-menu-nav .nav-item .nav-link.active {
+  color: #7269ef;
+  background-color: #f7f7ff;
+}
+[data-bs-theme=dark] .side-menu-nav .nav-item .nav-link {
+  color: #a6b0cf;
+}
+[data-bs-theme=dark] .side-menu-nav .nav-item .nav-link:hover,
+[data-bs-theme=dark] .side-menu-nav .nav-item .nav-link.active {
+  color: #ffffff;
+  background-color: #3e4a56;
+}
+
+/* Ajustes para conteúdo dentro do layout Chatvia */
+.chatvia-main .content-page {
+  padding: 24px;
+}
+
+.page-title-box {
+  padding-bottom: 16px;
+}
+
+.stat-card {
+  border: 1px solid var(--bs-border-color);
+  border-radius: 0.25rem;
+  background: var(--bs-secondary-bg);
+}
+
+.chat-bubble-in {
+  background: #f5f7fb;
+  color: #495057;
+  border: 1px solid #e6ebf5;
+}
+
+.chat-bubble-out {
+  background: #7269ef;
+  color: #fff;
+  border: 1px solid #7269ef;
+}
+
+.conversation-item {
+  cursor: pointer;
+  transition: all .2s;
+  border-radius: 4px;
+}
+.conversation-item:hover {
+  background-color: var(--bs-tertiary-bg);
+}
+.conversation-item.active {
+  background-color: var(--bs-tertiary-bg);
+}
+
+.crm-badge-open { background: rgba(6,214,160,.15); color: #06d6a0; }
+.crm-badge-pending { background: rgba(255,209,102,.2); color: #c99500; }
+.crm-badge-closed { background: rgba(122,127,154,.15); color: #7a7f9a; }
+
+.crm-table th { font-weight: 600; color: #495057; font-size: 13px; }
+.crm-table td { vertical-align: middle; font-size: 14px; }
+
+.chatvia-main .card {
+  margin-bottom: 24px;
+}
+
+/* Tela de conversas até o fim: altura total da viewport, composer encostado embaixo */
+.conv-root {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 540px;
+}
+
+/* Clips de anexo + gravação de áudio */
+.chat-input-section { position: relative; }
+.attach-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 29;
+  background: transparent;
+}
+.attach-panel {
+  position: absolute;
+  left: 16px;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  display: flex;
+  gap: 18px;
+  padding: 14px 18px;
+}
+.attach-item {
+  background: none;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: #495057;
+  font-size: 12px;
+  cursor: pointer;
+}
+.attach-item:hover { color: #7269ef; }
+.attach-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 22px;
+  box-shadow: 0 2px 6px rgba(0,0,0,.18);
+}
+.rec-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #dc3545;
+  animation: recpulse 1s ease-in-out infinite;
+  flex-shrink: 0;
+}
+@keyframes recpulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+
+/* Ações da mensagem (fixar/editar/excluir) — aparecem ao passar o mouse */
+.msg-actions {
+  position: absolute;
+  top: -14px;
+  right: 6px;
+  display: none;
+  gap: 4px;
+  z-index: 5;
+}
+.conversation-list:hover .msg-actions {
+  display: flex;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: #cfd4e2; border-radius: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
