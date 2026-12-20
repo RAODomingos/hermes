@@ -4,9 +4,10 @@ import { useRoute } from 'vue-router';
 import api from '../services/api';
 import DepartmentsView from './DepartmentsView.vue';
 import UsersView from './UsersView.vue';
+import { alertSettings, DEFAULT_ALERT_SETTINGS, saveAlertSettings, playAlertSound } from '../services/alertSettings';
 
 const route = useRoute();
-const activeTab = ref(route.query.tab || 'channels');
+const activeTab = ref(route.query.tab || 'general');
 watch(() => route.query.tab, (t) => { if (t) activeTab.value = String(t); });
 
 const loading = ref(true);
@@ -17,6 +18,32 @@ const remoteInboxes = ref([]);
 const remoteLoading = ref(false);
 const message = ref('');
 const error = ref('');
+
+// Alertas (aba Geral): som ao receber + tempos sem resposta (amarelo/vermelho)
+const alertForm = ref({ ...alertSettings.value });
+const savingAlerts = ref(false);
+async function saveAlerts() {
+  const yellow = Math.round(Number(alertForm.value.yellowAfterMinutes));
+  const red = Math.round(Number(alertForm.value.redAfterMinutes));
+  if (!Number.isFinite(yellow) || yellow < 1 || !Number.isFinite(red) || red < 1) {
+    showErr('Informe os tempos em minutos (mínimo de 1).');
+    return;
+  }
+  if (red <= yellow) {
+    showErr('O tempo do vermelho precisa ser maior que o do amarelo.');
+    return;
+  }
+  savingAlerts.value = true;
+  try {
+    const data = await saveAlertSettings({ soundEnabled: !!alertForm.value.soundEnabled, yellowAfterMinutes: yellow, redAfterMinutes: red });
+    alertForm.value = { ...data };
+    showMsg('Alertas salvos. As cores e o som valem para todos os usuários.');
+  } catch (e) {
+    showErr(e.response?.data?.error || 'Erro ao salvar alertas.');
+  } finally {
+    savingAlerts.value = false;
+  }
+}
 
 const showModal = ref(false);
 const modalMode = ref('create'); // create | import | edit
@@ -83,16 +110,21 @@ function webhookUrl(conn) {
 async function loadAll() {
   loading.value = true;
   try {
-    const [s, c, d, att] = await Promise.all([
+    const [s, c, d, att, alerts] = await Promise.all([
       api.get('/settings/whatsapp/server'),
       api.get('/settings/whatsapp/connections'),
       api.get('/departments'),
       api.get('/settings/attendance').catch(() => ({ data: { mode: 'reopen_2h', reopenAfterHours: 2 } })),
+      api.get('/settings/alerts').catch(() => ({ data: null })),
     ]);
     server.value = s.data;
     connections.value = c.data;
     departments.value = d.data;
     attendance.value = att.data;
+    if (alerts.data) {
+      alertSettings.value = { ...DEFAULT_ALERT_SETTINGS, ...alerts.data };
+      alertForm.value = { ...alertSettings.value };
+    }
     connections.value.filter((c) => c.status === 'connecting').forEach((c) => startPolling(c.id, false));
     showErr('');
   } catch (e) {
@@ -312,15 +344,56 @@ onMounted(loadAll);
     <div v-if="message && !error" class="alert alert-success py-2">{{ message }}</div>
     <div v-if="error" class="alert alert-danger py-2">{{ error }}</div>
 
-    <div class="card mb-4">
-      <div class="card-body pb-0">
+    <div class="card settings-tabs-card mb-4">
+      <div class="card-header">
         <ul class="nav nav-tabs nav-tabs-custom">
+          <li class="nav-item"><a class="nav-link" :class="{active: activeTab==='general'}" href="#" @click.prevent="activeTab='general'"><i class="ri-settings-3-line me-1"></i> Geral</a></li>
           <li class="nav-item"><a class="nav-link" :class="{active: activeTab==='channels'}" href="#" @click.prevent="activeTab='channels'"><i class="ri-plug-line me-1"></i> Canais</a></li>
           <li class="nav-item"><a class="nav-link" :class="{active: activeTab==='departments'}" href="#" @click.prevent="activeTab='departments'"><i class="ri-building-4-line me-1"></i> Departamentos</a></li>
           <li class="nav-item"><a class="nav-link" :class="{active: activeTab==='users'}" href="#" @click.prevent="activeTab='users'"><i class="ri-team-line me-1"></i> Usuários</a></li>
         </ul>
       </div>
     </div>
+
+    <!-- ===================== GERAL / ALERTAS ===================== -->
+    <template v-if="activeTab==='general'">
+      <div class="card mb-4">
+        <div class="card-body">
+          <h5 class="mb-1"><i class="ri-alarm-warning-line text-primary me-1"></i>Alertas de mensagens</h5>
+          <p class="text-muted font-size-13 mb-4">Som quando o cliente envia mensagem e cores por tempo sem resposta do atendimento na lista de conversas. Configuração geral: vale para todos os usuários (alteração só por administrador).</p>
+
+          <div class="form-check form-switch mb-4">
+            <input v-model="alertForm.soundEnabled" type="checkbox" class="form-check-input" id="alertSoundEnabled">
+            <label class="form-check-label" for="alertSoundEnabled">Tocar som quando o cliente enviar mensagem</label>
+            <div class="form-text">Vale em qualquer tela do sistema (a aba precisa estar aberta; o navegador pode exigir uma primeira interação com a página).</div>
+          </div>
+
+          <div class="row g-3 align-items-end mb-3">
+            <div class="col-md-4">
+              <label class="form-label" for="alertYellow">Amarelo após (minutos sem resposta)</label>
+              <input v-model.number="alertForm.yellowAfterMinutes" type="number" min="1" max="1440" class="form-control" id="alertYellow">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label" for="alertRed">Vermelho após (minutos sem resposta)</label>
+              <input v-model.number="alertForm.redAfterMinutes" type="number" min="2" max="10080" class="form-control" id="alertRed">
+            </div>
+            <div class="col-md-4">
+              <button type="button" class="btn btn-light" @click="playAlertSound({ force: true })"><i class="ri-volume-up-line me-1"></i>Testar som</button>
+            </div>
+          </div>
+
+          <ul class="list-unstyled small mb-4">
+            <li class="mb-1"><span class="d-inline-block rounded-circle me-2" style="width:9px;height:9px;background:#22c55e;"></span><strong>Nova:</strong> cliente aguardando resposta (fundo verde + balão “Nova”).</li>
+            <li class="mb-1"><span class="d-inline-block rounded-circle me-2" style="width:9px;height:9px;background:#eab308;"></span><strong>Amarelo:</strong> sem resposta do atendimento há {{ alertForm.yellowAfterMinutes }} min ou mais.</li>
+            <li><span class="d-inline-block rounded-circle me-2" style="width:9px;height:9px;background:#ef4444;"></span><strong>Vermelho:</strong> sem resposta do atendimento há {{ alertForm.redAfterMinutes }} min ou mais.</li>
+          </ul>
+
+          <button type="button" class="btn btn-primary" :disabled="savingAlerts" @click="saveAlerts">
+            <span v-if="savingAlerts" class="spinner-border spinner-border-sm me-1" role="status"></span>Salvar alertas
+          </button>
+        </div>
+      </div>
+    </template>
 
     <!-- ===================== CANAIS ===================== -->
     <template v-if="activeTab==='channels'">
@@ -560,3 +633,53 @@ onMounted(loadAll);
     </div>
   </div>
 </template>
+
+<style scoped>
+/* Barra de abas (mesmo padrão de Recursos): ativa preenchida em toda a altura, sem branco acima */
+.settings-tabs-card > .card-header {
+  background: transparent;
+  padding: 0 12px;
+  border-bottom: 0;
+}
+.settings-tabs-card .nav-tabs-custom {
+  border-bottom: 1px solid var(--bs-border-color);
+  align-items: stretch;
+}
+.settings-tabs-card .nav-tabs-custom .nav-item {
+  flex: 1 1 auto;
+  display: flex;
+}
+.settings-tabs-card .nav-tabs-custom .nav-link {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: .8rem 1rem;
+  font-weight: 600;
+  text-align: center;
+  border-radius: 10px 10px 0 0;
+}
+.settings-tabs-card .nav-tabs-custom .nav-item .nav-link:hover:not(.active) {
+  background: #fafaff;
+}
+.settings-tabs-card .nav-tabs-custom .nav-item .nav-link.active {
+  background: #f7f7ff;
+  color: #7269ef;
+}
+.settings-tabs-card .nav-tabs-custom .nav-item .nav-link::after {
+  bottom: 0;
+  height: 3px;
+}
+@media (max-width: 575.98px) {
+  .settings-tabs-card > .card-header {
+    padding: 0 8px;
+  }
+  .settings-tabs-card .nav-tabs-custom .nav-item {
+    flex: 1 1 33%;
+  }
+  .settings-tabs-card .nav-tabs-custom .nav-link {
+    padding: .65rem .55rem;
+    font-size: 12px;
+  }
+}
+</style>

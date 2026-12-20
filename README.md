@@ -5,7 +5,7 @@ MVP de um **CRM de atendimento para WhatsApp** com multi-departamentos, login e 
 ## Stack
 
 - **Frontend:** Vue 3 + Vite + Tailwind CSS + daisyUI + Lucide Icons
-- **Backend:** Node.js + Express + JWT + banco local em JSON (sem dependência externa)
+- **Backend:** Node.js + Express + JWT + MySQL (modelo em `backend/src/schema.js`, criado/atualizado automaticamente na subida)
 
 ## Estrutura
 
@@ -26,15 +26,25 @@ chatzap/
 
 ## Como rodar
 
+### Pré-requisitos
+
+- Node.js 20+
+- MySQL 8 (criar o banco antes — as tabelas são criadas automaticamente pelo backend):
+
+```sql
+CREATE DATABASE chatzap CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+```
+
 ### 1) Backend
 
 ```bash
 cd backend
+cp .env.example .env   # ajuste DB_*, JWT_SECRET e ORKESIO_*
 npm install
 npm run dev
 ```
 
-API em: `http://localhost:3001`
+API em: `http://localhost:3001` (na subida, `initSchema()` cria/atualiza todas as tabelas — sem SQL manual)
 
 ### 2) Frontend
 
@@ -46,14 +56,14 @@ npm install
 npm run dev
 ```
 
-App em: `http://localhost:5173`
+App em: `http://localhost:5173` (o Vite faz proxy de `/api` para `localhost:3001`)
 
 ## Credenciais de demonstração
 
 - **Admin:** `admin@chatzap.com` / `123456`
 - **Atendente:** `carlos@chatzap.com` / `123456`
 
-> O banco local é criado automaticamente em `backend/data/db.json` no primeiro start, com dados de exemplo.
+> O modelo do banco (`backend/src/schema.js`) roda automaticamente no primeiro start (`initSchema` idempotente: cria tabelas/colunas/índices que faltarem). Os dados de demonstração acima são inseridos apenas se a tabela de usuários estiver vazia.
 
 ## WhatsApp (Orkesio) — múltiplas conexões
 

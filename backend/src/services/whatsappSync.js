@@ -100,6 +100,18 @@ function chatPhone(chat, msg) {
   return d || null;
 }
 
+// Foto do contato no WhatsApp: vem em picture_url do chat (GET /chats, webhook) — nunca manual.
+function chatPicture(chat, msg) {
+  return (
+    chat?.picture_url ||
+    chat?.picture_preview_url ||
+    chat?.picture?.url ||
+    msg?.author?.picture_url ||
+    msg?.chat?.picture_url ||
+    null
+  );
+}
+
 function chatName(chat, msg) {
   return (
     chat?.name ||
@@ -153,6 +165,7 @@ async function upsertConversation({ connection: rawConnection, chat, msg, previe
   const externalChatId = chat?.id || msg?.chat_id || null;
   const phone = chatPhone(chat, msg);
   const name = chatName(chat, msg);
+  const picture = chatPicture(chat, msg);
 
   let existing = null;
   if (forceConversationId) {
@@ -173,6 +186,7 @@ async function upsertConversation({ connection: rawConnection, chat, msg, previe
     if (connection?.id && !existing.whatsapp_connection_id) patch.whatsapp_connection_id = connection.id;
     if (externalChatId && !existing.external_chat_id) patch.external_chat_id = externalChatId;
     if (name && (!existing.contact_name || existing.contact_name === existing.contact_phone)) patch.contact_name = name;
+    if (picture && existing.contact_avatar_url !== picture) patch.contact_avatar_url = picture;
     if (phone && (!existing.contact_phone || existing.contact_phone === externalChatId)) {
       patch.contact_phone = phone.startsWith('+') ? phone : `+${phone}`;
     }
@@ -196,9 +210,21 @@ async function upsertConversation({ connection: rawConnection, chat, msg, previe
   const id = crypto.randomUUID();
   const contactName = name || (phone ? `+${phone}` : 'Contato WhatsApp');
   const contactPhone = phone ? (phone.startsWith('+') ? phone : `+${phone}`) : (externalChatId || 'WhatsApp');
+  // Herda e-mail/foto/comentário interno de outra conversa do mesmo cliente (telefone)
+  let inherited = {};
+  const phoneDigits = digits(contactPhone);
+  if (phoneDigits) {
+    const profileRows = await query('SELECT contact_phone, contact_email, contact_avatar_url, customer_note FROM conversations ORDER BY created_at DESC').catch(() => []);
+    const same = profileRows.filter((r) => digits(r.contact_phone) === phoneDigits);
+    inherited = {
+      contact_email: same.find((r) => r.contact_email)?.contact_email || null,
+      contact_avatar_url: same.find((r) => r.contact_avatar_url)?.contact_avatar_url || null,
+      customer_note: same.find((r) => r.customer_note)?.customer_note || null,
+    };
+  }
   await query(
-    `INSERT INTO conversations (id, contact_name, contact_phone, department_id, assigned_to, status, last_message, last_message_at, unread, external_chat_id, whatsapp_connection_id)
-     VALUES (:id,:contact_name,:contact_phone,:department_id,NULL,'open',:last_message,:last_message_at,0,:external_chat_id,:whatsapp_connection_id)`,
+    `INSERT INTO conversations (id, contact_name, contact_phone, department_id, assigned_to, status, last_message, last_message_at, unread, external_chat_id, whatsapp_connection_id, contact_email, contact_avatar_url, customer_note)
+     VALUES (:id,:contact_name,:contact_phone,:department_id,NULL,'open',:last_message,:last_message_at,0,:external_chat_id,:whatsapp_connection_id,:contact_email,:contact_avatar_url,:customer_note)`,
     {
       id,
       contact_name: contactName,
@@ -208,10 +234,39 @@ async function upsertConversation({ connection: rawConnection, chat, msg, previe
       last_message_at: lastAt || new Date(),
       external_chat_id: externalChatId,
       whatsapp_connection_id: connection?.id || null,
+      ...inherited,
+      contact_avatar_url: picture || inherited.contact_avatar_url || null,
     }
   );
   const created = await query('SELECT * FROM conversations WHERE id = :id LIMIT 1', { id });
   return created[0];
+}
+
+// Resposta/citação vinda do WhatsApp: msg.reply_to (id externo) + msg.quoted {id, author, preview}.
+async function resolveReplyFields(conversation, msg) {
+  const empty = { reply_to_id: null, reply_to_text: null, reply_to_sender_name: null };
+  const quoted = msg?.quoted && typeof msg.quoted === 'object' ? msg.quoted : null;
+  const replyExtId = msg?.reply_to ? String(msg.reply_to) : (quoted?.id ? String(quoted.id) : null);
+  if (!replyExtId && !quoted) return empty;
+  let localId = replyExtId;
+  let senderName = quoted?.author?.name || '';
+  let text = quoted?.preview || '';
+  if (replyExtId) {
+    const rows = await query(
+      'SELECT id, sender_name, text, deleted FROM messages WHERE conversation_id = :cid AND external_message_id = :ext LIMIT 1',
+      { cid: conversation.id, ext: replyExtId }
+    ).catch(() => []);
+    if (rows[0]) {
+      localId = rows[0].id;
+      senderName = senderName || rows[0].sender_name || '';
+      text = rows[0].deleted ? 'Mensagem apagada' : (text || rows[0].text || '');
+    }
+  }
+  return {
+    reply_to_id: localId,
+    reply_to_text: String(text || '').slice(0, 500) || null,
+    reply_to_sender_name: senderName || null,
+  };
 }
 
 async function upsertMessage({ conversation, msg, sender, senderName, text, timestamp, externalStatus }) {
@@ -235,6 +290,12 @@ async function upsertMessage({ conversation, msg, sender, senderName, text, time
       if (mediaUrl) { sets.push('media_url = :url'); params.url = mediaUrl; }
       if (mimeType) { sets.push('mime_type = :mime'); params.mime = mimeType; }
       if (filename) { sets.push('filename = :fn'); params.fn = filename; }
+      if (msg?.reply_to || msg?.quoted) {
+        const rf = await resolveReplyFields(conversation, msg);
+        if (rf.reply_to_id) { sets.push('reply_to_id = :reply_to_id'); params.reply_to_id = rf.reply_to_id; }
+        if (rf.reply_to_text) { sets.push('reply_to_text = :reply_to_text'); params.reply_to_text = rf.reply_to_text; }
+        if (rf.reply_to_sender_name) { sets.push('reply_to_sender_name = :reply_to_sender_name'); params.reply_to_sender_name = rf.reply_to_sender_name; }
+      }
       if (sets.length) await query(`UPDATE messages SET ${sets.join(', ')} WHERE id = :id`, params);
       return { inserted: false, id: exists[0].id };
     }
@@ -257,9 +318,15 @@ async function upsertMessage({ conversation, msg, sender, senderName, text, time
   }
 
   const id = crypto.randomUUID();
+  const replyFields = await resolveReplyFields(conversation, msg);
+  const contactRaw = waType === 'contacts' ? msg?.contacts?.[0] : null;
+  const contactPayload = contactRaw ? JSON.stringify({
+    name: String(contactRaw.name || 'Contato'),
+    phone: String(contactRaw.phones?.[0]?.number || contactRaw.phones?.[0] || '').replace(/\D/g, ''),
+  }) : null;
   await query(
-    `INSERT INTO messages (id, conversation_id, sender, sender_name, text, timestamp, external_message_id, external_status, wa_type, media_url, mime_type, filename, media_size, deleted)
-     VALUES (:id,:conversation_id,:sender,:sender_name,:text,:timestamp,:external_message_id,:external_status,:wa_type,:media_url,:mime_type,:filename,:media_size,:deleted)`,
+    `INSERT INTO messages (id, conversation_id, sender, sender_name, text, timestamp, external_message_id, external_status, wa_type, media_url, mime_type, filename, media_size, deleted, reply_to_id, reply_to_text, reply_to_sender_name, contact_payload)
+     VALUES (:id,:conversation_id,:sender,:sender_name,:text,:timestamp,:external_message_id,:external_status,:wa_type,:media_url,:mime_type,:filename,:media_size,:deleted,:reply_to_id,:reply_to_text,:reply_to_sender_name,:contact_payload)`,
     {
       id,
       conversation_id: conversation.id,
@@ -275,6 +342,8 @@ async function upsertMessage({ conversation, msg, sender, senderName, text, time
       filename,
       media_size: mediaSize,
       deleted: isDeleted,
+      ...replyFields,
+      contact_payload: contactPayload,
     }
   );
   return { inserted: true, id };

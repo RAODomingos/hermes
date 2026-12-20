@@ -13,6 +13,47 @@ const UPLOADS_DIR = path.join(__dirname, '..', '..', 'uploads');
 const MEDIA_SEND_TYPES = ['image', 'video', 'audio', 'voice', 'document', 'sticker'];
 const MAX_BASE64_BYTES = 24 * 1024 * 1024;
 
+function parseTags(value) {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) return parsed.map((x) => String(x).trim()).filter(Boolean);
+  } catch { /* legado: texto separado por vírgula */ }
+  return String(value).split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function phoneDigitsOnly(phone) {
+  return String(phone || '').replace(/\D/g, '');
+}
+
+// Cliente = mesmo telefone (dígitos). Perfil (e-mail/foto/nota/tags) é compartilhado entre conversas dele.
+async function latestCustomerProfile(phone) {
+  const empty = { contactEmail: null, contactAvatarUrl: null, customerNote: '', tags: null };
+  const digits = phoneDigitsOnly(phone);
+  if (!digits) return empty;
+  const rows = await query(
+    'SELECT contact_phone, contact_email, contact_avatar_url, customer_note, tags FROM conversations ORDER BY created_at DESC'
+  ).catch(() => []);
+  const same = rows.filter((r) => phoneDigitsOnly(r.contact_phone) === digits);
+  const tagsRow = same.find((r) => {
+    const t = parseTags(r.tags);
+    return t.length > 0;
+  });
+  return {
+    contactEmail: same.find((r) => r.contact_email)?.contact_email || null,
+    contactAvatarUrl: same.find((r) => r.contact_avatar_url)?.contact_avatar_url || null,
+    customerNote: same.find((r) => r.customer_note)?.customer_note || '',
+    tags: tagsRow ? tagsRow.tags : null,
+  };
+}
+
+async function samePhoneConversationIds(phone) {
+  const digits = phoneDigitsOnly(phone);
+  if (!digits) return [];
+  const rows = await query('SELECT id, contact_phone FROM conversations').catch(() => []);
+  return rows.filter((r) => phoneDigitsOnly(r.contact_phone) === digits).map((r) => r.id);
+}
+
 function mapMessage(m) {
   const isLocalFile = m.media_url && !/^https?:\/\//i.test(m.media_url);
   return {
@@ -33,6 +74,11 @@ function mapMessage(m) {
     pinnedUntil: m.pinned_until || null,
     editedAt: m.edited_at || null,
     deleted: !!m.deleted,
+    reaction: m.reaction || null,
+    contact: (() => { try { return m.contact_payload ? JSON.parse(m.contact_payload) : null; } catch { return null; } })(),
+    replyTo: m.reply_to_id
+      ? { id: m.reply_to_id, text: m.reply_to_text || '', senderName: m.reply_to_sender_name || '' }
+      : null,
   };
 }
 
@@ -75,11 +121,16 @@ function mapConversation(row) {
     id: row.id,
     contactName: row.contact_name,
     contactPhone: row.contact_phone,
+    contactEmail: row.contact_email || null,
+    contactAvatarUrl: row.contact_avatar_url || null,
+    customerNote: row.customer_note || '',
+    tags: parseTags(row.tags),
     departmentId: row.department_id,
     assignedTo: row.assigned_to,
     status: row.status,
     lastMessage: row.last_message || '',
     lastMessageAt: row.last_message_at,
+    lastMessageSender: row.last_message_sender || null,
     unread: Number(row.unread || 0),
     createdAt: row.created_at,
     departmentName: row.department_name || null,
@@ -93,7 +144,8 @@ function mapConversation(row) {
 
 const baseSelect = `
   SELECT c.*, d.name AS department_name, d.color AS department_color, u.name AS assignee_name,
-         w.name AS whatsapp_connection_name
+         w.name AS whatsapp_connection_name,
+         (SELECT m.sender FROM messages m WHERE m.conversation_id = c.id ORDER BY m.timestamp DESC LIMIT 1) AS last_message_sender
   FROM conversations c
   LEFT JOIN departments d ON d.id = c.department_id
   LEFT JOIN users u ON u.id = c.assigned_to
@@ -158,6 +210,45 @@ router.get('/:id', authRequired, async (req, res) => {
   res.json(mapConversation(rows[0]));
 });
 
+// Últimas conversas do mesmo cliente (mesmo telefone), mais recente primeiro
+router.get('/:id/customer-history', authRequired, async (req, res) => {
+  const current = await query('SELECT id, contact_phone FROM conversations WHERE id = :id LIMIT 1', { id: req.params.id });
+  if (current.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  const digits = phoneDigitsOnly(current[0].contact_phone);
+  const rows = await query(`${baseSelect} ORDER BY COALESCE(c.last_message_at, c.created_at) DESC`);
+  const list = rows.filter((r) => r.id === req.params.id || (digits && phoneDigitsOnly(r.contact_phone) === digits));
+  res.json(list.slice(0, 10).map(mapConversation));
+});
+
+// Busca/ atualiza a foto do contato no WhatsApp (GET /chats/{id}/picture) e propaga ao cliente.
+router.post('/:id/refresh-avatar', authRequired, async (req, res) => {
+  const rows = await query(`${baseSelect} WHERE c.id = :id LIMIT 1`, { id: req.params.id });
+  if (rows.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  const conv = rows[0];
+  const respond = async () => {
+    const fresh = await query(`${baseSelect} WHERE c.id = :id LIMIT 1`, { id: req.params.id });
+    return res.json(mapConversation(fresh[0]));
+  };
+  if (!conv.external_chat_id || !conv.whatsapp_connection_id) return respond();
+  const conn = await resolveConnectionForConversation(conv);
+  if (!conn || !conn.enabled) return respond();
+  let url = null;
+  try {
+    const data = await orkesio.getChatPicture(conn, { chat_id: conv.external_chat_id, size: 'preview', force: req.body?.force === true });
+    url = data?.url || null;
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: `Não foi possível buscar a foto do WhatsApp: ${err.message}`, code: err.code || null, upstreamStatus: err.upstreamStatus || null });
+  }
+  if (url !== (conv.contact_avatar_url || null)) {
+    const ids = await samePhoneConversationIds(conv.contact_phone);
+    await query('UPDATE conversations SET contact_avatar_url = :url WHERE id = :id', { url, id: conv.id });
+    for (const otherId of ids) {
+      if (otherId !== conv.id) await query('UPDATE conversations SET contact_avatar_url = :url WHERE id = :id', { url, id: otherId });
+    }
+  }
+  return respond();
+});
+
 router.post('/', authRequired, async (req, res) => {
   const { contactName, contactPhone, departmentId, whatsappConnectionId } = req.body || {};
   if (!contactName || !contactPhone) {
@@ -169,15 +260,20 @@ router.post('/', authRequired, async (req, res) => {
     if (conn?.departmentId) finalDepartmentId = conn.departmentId;
   }
   const id = crypto.randomUUID();
+  const inherited = await latestCustomerProfile(contactPhone);
   await query(
-    `INSERT INTO conversations (id, contact_name, contact_phone, department_id, assigned_to, status, last_message, last_message_at, unread, whatsapp_connection_id)
-     VALUES (:id, :contact_name, :contact_phone, :department_id, NULL, 'open', '', NOW(), 0, :whatsapp_connection_id)`,
+    `INSERT INTO conversations (id, contact_name, contact_phone, department_id, assigned_to, status, last_message, last_message_at, unread, whatsapp_connection_id, contact_email, contact_avatar_url, customer_note, tags)
+     VALUES (:id, :contact_name, :contact_phone, :department_id, NULL, 'open', '', NOW(), 0, :whatsapp_connection_id, :contact_email, :contact_avatar_url, :customer_note, :tags)`,
     {
       id,
       contact_name: String(contactName).trim(),
       contact_phone: String(contactPhone).trim(),
       department_id: finalDepartmentId,
       whatsapp_connection_id: whatsappConnectionId || null,
+      contact_email: inherited.contactEmail,
+      contact_avatar_url: inherited.contactAvatarUrl,
+      customer_note: inherited.customerNote || null,
+      tags: inherited.tags || null,
     }
   );
   const rows = await query(`${baseSelect} WHERE c.id = :id LIMIT 1`, { id });
@@ -188,9 +284,12 @@ router.patch('/:id', authRequired, async (req, res) => {
   const existing = await query('SELECT * FROM conversations WHERE id = :id LIMIT 1', { id: req.params.id });
   if (existing.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
 
-  const { status, departmentId, assignedTo, unread, whatsappConnectionId } = req.body || {};
+  const { status, departmentId, assignedTo, unread, whatsappConnectionId, contactName, contactPhone, contactEmail, customerNote, tags } = req.body || {};
   const fields = [];
   const params = { id: req.params.id };
+  // Campos do cliente (e-mail/foto/nota): propagam para todas as conversas do mesmo telefone
+  const customerFields = [];
+  const customerParams = {};
 
   if (status !== undefined) { fields.push('status = :status'); params.status = status; }
   if (departmentId !== undefined) { fields.push('department_id = :department_id'); params.department_id = departmentId || null; }
@@ -198,8 +297,58 @@ router.patch('/:id', authRequired, async (req, res) => {
   if (unread !== undefined) { fields.push('unread = :unread'); params.unread = Number(unread); }
   if (whatsappConnectionId !== undefined) { fields.push('whatsapp_connection_id = :whatsapp_connection_id'); params.whatsapp_connection_id = whatsappConnectionId || null; }
 
+  if (contactEmail !== undefined) {
+    const email = String(contactEmail || '').trim();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: 'E-mail inválido.' });
+    fields.push('contact_email = :contact_email'); params.contact_email = email || null;
+    customerFields.push('contact_email = :c_contact_email'); customerParams.c_contact_email = email || null;
+  }
+  // Foto NÃO é editável manualmente: vem do WhatsApp (sync/webhook ou POST /:id/refresh-avatar).
+  if (contactName !== undefined) {
+    const name = String(contactName || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    if (!name) return res.status(400).json({ error: 'Nome do cliente não pode ficar vazio.' });
+    fields.push('contact_name = :contact_name'); params.contact_name = name;
+    customerFields.push('contact_name = :c_contact_name'); customerParams.c_contact_name = name;
+  }
+  if (contactPhone !== undefined) {
+    const phone = String(contactPhone || '').trim();
+    const digits = phoneDigitsOnly(phone);
+    if (digits.length < 10 || digits.length > 15) return res.status(400).json({ error: 'Telefone inválido (use DDD + número).' });
+    fields.push('contact_phone = :contact_phone'); params.contact_phone = phone;
+    customerFields.push('contact_phone = :c_contact_phone'); customerParams.c_contact_phone = phone;
+  }
+  if (customerNote !== undefined) {
+    const note = String(customerNote || '').trim().slice(0, 2000);
+    fields.push('customer_note = :customer_note'); params.customer_note = note || null;
+    customerFields.push('customer_note = :c_customer_note'); customerParams.c_customer_note = note || null;
+  }
+  if (tags !== undefined) {
+    if (!Array.isArray(tags)) return res.status(400).json({ error: 'Tags devem ser uma lista.' });
+    const seen = new Set();
+    const normalized = [];
+    for (const raw of tags) {
+      const tag = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+      if (!tag || seen.has(tag.toLowerCase())) continue;
+      seen.add(tag.toLowerCase());
+      normalized.push(tag);
+      if (normalized.length >= 20) break;
+    }
+    const tagsJson = JSON.stringify(normalized);
+    fields.push('tags = :tags'); params.tags = tagsJson;
+    // Tags são do cliente (contato), não da conversa: propaga para todas as conversas do mesmo telefone.
+    customerFields.push('tags = :c_tags'); customerParams.c_tags = tagsJson;
+  }
+
   if (fields.length > 0) {
     await query(`UPDATE conversations SET ${fields.join(', ')} WHERE id = :id`, params);
+  }
+
+  if (customerFields.length > 0) {
+    const ids = await samePhoneConversationIds(existing[0].contact_phone);
+    for (const otherId of ids) {
+      if (otherId === req.params.id) continue;
+      await query(`UPDATE conversations SET ${customerFields.join(', ')} WHERE id = :otherId`, { ...customerParams, otherId });
+    }
   }
 
   const rows = await query(`${baseSelect} WHERE c.id = :id LIMIT 1`, { id: req.params.id });
@@ -232,14 +381,29 @@ router.post('/:id/messages', authRequired, async (req, res) => {
   const body = req.body || {};
   const text = body.text ? String(body.text).trim() : '';
   const requestedType = body.type || 'text';
+  const isContact = requestedType === 'contacts';
   const isMedia = MEDIA_SEND_TYPES.includes(requestedType);
   const base64Raw = body.base64 ? String(body.base64).replace(/^data:[^;,]+;base64,/, '') : null;
   const remoteUrl = body.url ? String(body.url).trim() : null;
 
-  if (!isMedia && !text) {
+  // Contato compartilhado: {name, phone} (ou contacts[0] no formato da Orkesio)
+  let contactPayload = null;
+  if (isContact) {
+    const raw = Array.isArray(body.contacts) ? body.contacts[0] : (body.contact || null);
+    const phones = raw?.phones;
+    const phoneRaw = String(raw?.phone || (Array.isArray(phones) ? (typeof phones[0] === 'string' ? phones[0] : phones[0]?.number) : '') || '').trim();
+    const digits = phoneRaw.replace(/\D/g, '');
+    const name = String(raw?.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    if (!name || digits.length < 10 || digits.length > 15) {
+      return res.status(400).json({ error: 'Contato inválido: informe nome e telefone com DDD.' });
+    }
+    contactPayload = { name, phone: digits.startsWith('55') ? digits : (digits.length <= 11 ? '55' + digits : digits) };
+  }
+
+  if (!isMedia && !isContact && !text) {
     return res.status(400).json({ error: 'Mensagem não pode ser vazia.' });
   }
-  if (requestedType !== 'text' && !isMedia) {
+  if (requestedType !== 'text' && !isMedia && !isContact) {
     return res.status(400).json({ error: `Tipo de mensagem não suportado: ${requestedType}` });
   }
   if (isMedia && !base64Raw && !remoteUrl) {
@@ -252,6 +416,20 @@ router.post('/:id/messages', authRequired, async (req, res) => {
   const mimeType = body.mimeType ? String(body.mimeType) : null;
   const filename = body.filename ? String(body.filename) : null;
 
+  // Responder/citar: valida a mensagem original na mesma conversa e guarda snapshot p/ exibição
+  let replySnapshot = null;
+  if (body.replyToId) {
+    const target = await findMessage(conv.id, String(body.replyToId));
+    if (!target) return res.status(400).json({ error: 'Mensagem respondida não encontrada.' });
+    replySnapshot = {
+      id: target.id,
+      text: target.deleted ? 'Mensagem apagada' : String(target.text || '').slice(0, 500),
+      senderName: target.sender_name || '',
+      // Apagada: a API não aceita reply_to nela — a citação fica só no CRM
+      externalId: target.deleted ? null : (target.external_message_id || null),
+    };
+  }
+
   if (base64Raw) {
     const buffer = Buffer.from(base64Raw, 'base64');
     if (buffer.length > MAX_BASE64_BYTES) {
@@ -263,23 +441,27 @@ router.post('/:id/messages', authRequired, async (req, res) => {
     await fs.promises.writeFile(path.join(UPLOADS_DIR, mediaFileName), buffer);
   }
 
-  const storedText = text || (isMedia ? mediaPlaceholder(requestedType) : '');
+  const storedText = text || (isContact ? '[Contato]' : (isMedia ? mediaPlaceholder(requestedType) : ''));
   const msg = {
     id: msgId,
     conversation_id: conv.id,
     sender: 'agent',
     sender_name: req.user.name,
     text: storedText,
-    wa_type: isMedia ? requestedType : 'text',
+    wa_type: isContact ? 'contacts' : (isMedia ? requestedType : 'text'),
     media_url: mediaFileName || remoteUrl || null,
     mime_type: mimeType,
     filename,
     media_size: mediaSize,
+    reply_to_id: replySnapshot?.id || null,
+    reply_to_text: replySnapshot?.text || null,
+    reply_to_sender_name: replySnapshot?.senderName || null,
+    contact_payload: contactPayload ? JSON.stringify(contactPayload) : null,
   };
 
   await query(
-    `INSERT INTO messages (id, conversation_id, sender, sender_name, text, timestamp, wa_type, media_url, mime_type, filename, media_size)
-     VALUES (:id, :conversation_id, :sender, :sender_name, :text, NOW(), :wa_type, :media_url, :mime_type, :filename, :media_size)`,
+    `INSERT INTO messages (id, conversation_id, sender, sender_name, text, timestamp, wa_type, media_url, mime_type, filename, media_size, reply_to_id, reply_to_text, reply_to_sender_name, contact_payload)
+     VALUES (:id, :conversation_id, :sender, :sender_name, :text, NOW(), :wa_type, :media_url, :mime_type, :filename, :media_size, :reply_to_id, :reply_to_text, :reply_to_sender_name, :contact_payload)`,
     msg
   );
 
@@ -300,11 +482,13 @@ router.post('/:id/messages', authRequired, async (req, res) => {
       const data = await orkesio.sendMessage(conn, {
         to,
         type: msg.wa_type,
-        text: text || undefined,
+        text: isContact ? undefined : (text || undefined),
         base64: base64Raw || undefined,
         url: remoteUrl || undefined,
         mime_type: mimeType || undefined,
         filename: filename || undefined,
+        contacts: isContact ? [{ name: contactPayload.name, phones: [{ number: contactPayload.phone }] }] : undefined,
+        reply_to: replySnapshot?.externalId || undefined,
         track_source: 'chatzap_crm',
         track_id: msg.id,
       });
@@ -337,6 +521,7 @@ router.patch('/:id/messages/:messageId', authRequired, async (req, res) => {
   const message = await findMessage(conv.id, req.params.messageId);
   if (!message) return res.status(404).json({ error: 'Mensagem não encontrada.' });
   if (message.deleted) return res.status(400).json({ error: 'Mensagem apagada não pode ser editada.' });
+  if (message.sender !== 'agent') return res.status(403).json({ error: 'Mensagem recebida do cliente não pode ser editada.' });
 
   const text = req.body?.text ? String(req.body.text).trim() : '';
   if (!text) return res.status(400).json({ error: 'Texto não pode ser vazio.' });
@@ -357,6 +542,36 @@ router.patch('/:id/messages/:messageId', authRequired, async (req, res) => {
   res.json({ ...mapMessage(rows[0]), whatsappEdit });
 });
 
+// Reagir com emoji (uma reação por mensagem; repetir o mesmo emoji remove, outro troca)
+const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+router.patch('/:id/messages/:messageId/reaction', authRequired, async (req, res) => {
+  const convRows = await query('SELECT * FROM conversations WHERE id = :id LIMIT 1', { id: req.params.id });
+  if (convRows.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  const message = await findMessage(convRows[0].id, req.params.messageId);
+  if (!message) return res.status(404).json({ error: 'Mensagem não encontrada.' });
+  if (message.deleted) return res.status(400).json({ error: 'Mensagem apagada não pode ser reagida.' });
+  const emoji = String(req.body?.emoji || '').trim();
+  if (emoji && !REACTION_EMOJIS.includes(emoji)) return res.status(400).json({ error: 'Emoji não suportado.' });
+  const next = !emoji || emoji === message.reaction ? null : emoji;
+
+  // Envia a reação ao WhatsApp via Orkesio (POST /messages/reactions; "" tira a reação da inbox).
+  // Sem id externo/conexão, fica só no CRM.
+  let whatsappReaction = { ok: false, skipped: true };
+  const conn = await resolveConnectionForConversation(convRows[0]);
+  if (message.external_message_id && conn && conn.enabled) {
+    try {
+      const data = await orkesio.reactMessage(conn, { message_id: message.external_message_id, emoji: next || '' });
+      whatsappReaction = { ok: true, id: data?.id || null };
+    } catch (err) {
+      return res.status(err.status || 502).json({ error: `WhatsApp não aceitou a reação: ${err.message}`, code: err.code || null, upstreamStatus: err.upstreamStatus || null });
+    }
+  }
+
+  await query('UPDATE messages SET reaction = :reaction WHERE id = :id', { reaction: next, id: message.id });
+  const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: message.id });
+  res.json({ ...mapMessage(rows[0]), whatsappReaction });
+});
+
 // Excluir mensagem (DELETE /messages/{id} na Orkesio quando houver id externo).
 // Localmente: soft-delete (some da conversa, arquivo local removido).
 router.delete('/:id/messages/:messageId', authRequired, async (req, res) => {
@@ -366,6 +581,7 @@ router.delete('/:id/messages/:messageId', authRequired, async (req, res) => {
   const message = await findMessage(conv.id, req.params.messageId);
   if (!message) return res.status(404).json({ error: 'Mensagem não encontrada.' });
   if (message.deleted) return res.status(400).json({ error: 'Mensagem já apagada.' });
+  if (message.sender !== 'agent') return res.status(403).json({ error: 'Mensagem recebida do cliente não pode ser apagada.' });
 
   let whatsappDelete = { ok: false, skipped: true };
   const conn = await resolveConnectionForConversation(conv);

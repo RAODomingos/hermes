@@ -5,6 +5,7 @@ const { authRequired, adminOnly } = require('../middleware/auth');
 const orkesio = require('../services/orkesio');
 const { upsertConversation } = require('../services/whatsappSync');
 const { MODES: SESSION_MODES, getAttendanceSettings, saveAttendanceSettings } = require('../services/attendanceSettings');
+const { getAlertSettings, saveAlertSettings } = require('../services/alertSettings');
 
 function sessionFieldsFromBody(b = {}) {
   const mode = SESSION_MODES.includes(b.sessionMode) ? b.sessionMode : null;
@@ -478,6 +479,18 @@ router.put('/attendance', authRequired, adminOnly, asyncHandler(async (req, res)
     return res.status(400).json({ error: 'Modo inválido. Use unique, reopen_2h ou continuous.' });
   }
   const saved = await saveAttendanceSettings({ mode, reopenAfterHours });
+  res.json(saved);
+}));
+
+// Alertas gerais (som ao receber + tempos de amarelo/vermelho sem resposta) — valem para todos;
+// leitura para qualquer usuário logado, alteração só admin (como a política de atendimento)
+router.get('/alerts', authRequired, asyncHandler(async (_req, res) => {
+  res.json(await getAlertSettings());
+}));
+
+router.put('/alerts', authRequired, adminOnly, asyncHandler(async (req, res) => {
+  const { soundEnabled, yellowAfterMinutes, redAfterMinutes } = req.body || {};
+  const saved = await saveAlertSettings({ soundEnabled, yellowAfterMinutes, redAfterMinutes });
   res.json(saved);
 }));
 

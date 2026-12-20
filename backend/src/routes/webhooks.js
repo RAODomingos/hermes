@@ -173,6 +173,26 @@ router.post('/orkesio', express.raw({ type: 'application/json', limit: '5mb' }),
       return res.json({ ok: true });
     }
 
+    if (eventType === 'message.reaction') {
+      // Reação da inbox feita fora do CRM (celular/WhatsApp Web): mantém a coluna local em dia.
+      // Reação do cliente (in) não é exibida: o CRM guarda só a reação da inbox por mensagem.
+      const msg = data.message || data.reaction || data || {};
+      const targetId = msg.target?.id || msg.target_id || data.target?.id || null;
+      const direction = msg.direction || data.direction || null;
+      const emoji = String(msg.emoji || data.emoji || '').slice(0, 16);
+      const action = msg.action || data.action || (emoji ? 'react' : 'unreact');
+      if (targetId && direction === 'out') {
+        const local = await findLocalMessage(connection, String(targetId), msg.track_id || null);
+        if (local) {
+          await query('UPDATE messages SET reaction = :reaction WHERE id = :id', {
+            reaction: action === 'unreact' || !emoji ? null : emoji,
+            id: local.id,
+          });
+        }
+      }
+      return res.json({ ok: true });
+    }
+
     if (eventType === 'message.received' || eventType === 'message.sent') {
       const msg = data.message || {};
       // history.* e outros não são balão; reaction/system também são filtrados em textForMessage

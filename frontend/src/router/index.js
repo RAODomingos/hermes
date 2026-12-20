@@ -9,6 +9,8 @@ import DepartmentsView from '../views/DepartmentsView.vue';
 import UsersView from '../views/UsersView.vue';
 import ReportsView from '../views/ReportsView.vue';
 import SettingsView from '../views/SettingsView.vue';
+import ResourcesView from '../views/ResourcesView.vue';
+import ContactsView from '../views/ContactsView.vue';
 
 const routes = [
   {
@@ -26,10 +28,17 @@ const routes = [
       { path: 'dashboard', name: 'dashboard', component: DashboardView },
       { path: 'conversations', name: 'conversations', component: ConversationsView },
       { path: 'conversations/:id', name: 'conversation', component: ConversationsView },
+      { path: 'contacts', name: 'contacts', component: ContactsView },
       { path: 'departments', redirect: '/settings?tab=departments' },
       { path: 'users', redirect: '/settings?tab=users' },
       { path: 'reports', name: 'reports', component: ReportsView },
       { path: 'settings', name: 'settings', component: SettingsView },
+      // "Recursos": funcionalidades futuras em abas numa página só (padrão de Configurações)
+      { path: 'resources', name: 'resources', component: ResourcesView },
+      { path: 'tags', redirect: '/resources?tab=tags' },
+      { path: 'quick-replies', redirect: '/resources?tab=quick-replies' },
+      { path: 'topics', redirect: '/resources?tab=topics' },
+      { path: 'macros', redirect: '/resources?tab=macros' },
     ],
   },
   { path: '/:pathMatch(.*)*', redirect: '/dashboard' },

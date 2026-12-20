@@ -1,7 +1,9 @@
 ﻿<script setup>
-import { computed, ref, onMounted, nextTick, watch } from 'vue';
+import { computed, ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue';
 import { useRoute, useRouter, RouterLink, RouterView } from 'vue-router';
 import { useAuth } from '../stores/auth';
+import api from '../services/api';
+import { fetchAlertSettings, playAlertSound } from '../services/alertSettings';
 
 const route = useRoute();
 const router = useRouter();
@@ -12,8 +14,11 @@ const theme = ref(localStorage.getItem('chatzap_theme') || 'light');
 const navItems = [
   { to: '/dashboard', label: 'Dashboard', icon: 'ri-dashboard-line' },
   { to: '/conversations', label: 'Atendimentos', icon: 'ri-message-3-line' },
+  { to: '/contacts', label: 'Contatos', icon: 'ri-contacts-book-2-line' },
   { to: '/reports', label: 'Relatórios', icon: 'ri-bar-chart-line' },
   { to: '/settings', label: 'Configurações', icon: 'ri-settings-2-line' },
+  // Recursos: página única com abas (Tags, Respostas, Assuntos, Macros...)
+  { to: '/resources', label: 'Recursos', icon: 'ri-apps-2-line' },
 ];
 
 function isActive(path) {
@@ -43,9 +48,50 @@ function initTooltips() {
   });
 }
 
+// Som de alerta fora da tela de Atendimentos: compara não lidas a cada 20s.
+// (Dentro de /conversations, a própria tela faz a detecção e toca o som.)
+let alertPollTimer = null;
+let alertPolling = false;
+let alertBaselineReady = false;
+let prevUnreadById = new Map();
+async function pollUnreadForSound() {
+  if (alertPolling || document.hidden) return;
+  if (route.path.startsWith('/conversations')) {
+    prevUnreadById = new Map();
+    alertBaselineReady = false;
+    return;
+  }
+  alertPolling = true;
+  try {
+    const { data } = await api.get('/conversations');
+    const list = Array.isArray(data) ? data : [];
+    if (alertBaselineReady) {
+      let increased = false;
+      for (const c of list) {
+        const before = prevUnreadById.get(c.id);
+        if (before !== undefined && (c.unread || 0) > before) increased = true;
+        if (before === undefined && (c.unread || 0) > 0) increased = true;
+      }
+      if (increased) playAlertSound();
+    }
+    prevUnreadById = new Map(list.map((c) => [c.id, c.unread || 0]));
+    alertBaselineReady = true;
+  } catch { /* tenta de novo no próximo ciclo */ }
+  finally {
+    alertPolling = false;
+  }
+}
+
 onMounted(async () => {
+  fetchAlertSettings();
+  pollUnreadForSound();
+  alertPollTimer = setInterval(pollUnreadForSound, 20000);
   await nextTick();
   initTooltips();
+});
+
+onBeforeUnmount(() => {
+  if (alertPollTimer) clearInterval(alertPollTimer);
 });
 
 watch(() => route.path, async () => {
@@ -93,6 +139,7 @@ const initials = computed(() => {
               :class="{ active: isActive(item.to) }"
             >
               <i :class="item.icon"></i>
+              <span v-if="item.soon" class="soon-dot" title="Em breve"></span>
             </RouterLink>
           </li>
 
@@ -137,5 +184,17 @@ const initials = computed(() => {
   height: 100vh;
   overflow-y: auto;
   background: var(--bs-sidebar-sub-bg, #f5f7fb);
+}
+.side-menu-nav .nav-link {
+  position: relative;
+}
+.soon-dot {
+  position: absolute;
+  top: 7px;
+  right: 11px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ffb020;
 }
 </style>

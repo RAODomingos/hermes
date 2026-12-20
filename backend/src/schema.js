@@ -61,6 +61,15 @@ async function initSchema() {
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
 
+    await conn.query(`CREATE TABLE IF NOT EXISTS tags (
+      id CHAR(36) NOT NULL PRIMARY KEY,
+      name VARCHAR(60) NOT NULL,
+      color VARCHAR(20) NOT NULL DEFAULT '#7269ef',
+      description VARCHAR(255) NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_tags_name (name)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+
     await conn.query(`CREATE TABLE IF NOT EXISTS whatsapp_connections (
       id CHAR(36) NOT NULL PRIMARY KEY,
       name VARCHAR(120) NOT NULL,
@@ -97,6 +106,12 @@ async function initSchema() {
       const [cols] = await conn.query(`SHOW COLUMNS FROM ${table} LIKE '${column}'`);
       if (cols.length === 0) await conn.query(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
     };
+
+    // --- Painel do cliente: e-mail, foto, comentário interno (por cliente/telefone) e tags (por conversa) ---
+    await ensureColumn('conversations', 'contact_email', "contact_email VARCHAR(160) NULL");
+    await ensureColumn('conversations', 'contact_avatar_url', "contact_avatar_url VARCHAR(500) NULL");
+    await ensureColumn('conversations', 'customer_note', "customer_note TEXT NULL");
+    await ensureColumn('conversations', 'tags', "tags TEXT NULL");
     await ensureColumn('whatsapp_connections', 'remote_name', "remote_name VARCHAR(120) NULL");
     await ensureColumn('whatsapp_connections', 'status', "status VARCHAR(30) NOT NULL DEFAULT 'disconnected'");
     await ensureColumn('whatsapp_connections', 'reason', "reason VARCHAR(60) NULL");
@@ -119,6 +134,12 @@ async function initSchema() {
     await ensureColumn('messages', 'pinned_until', "pinned_until DATETIME NULL");
     await ensureColumn('messages', 'edited_at', "edited_at DATETIME NULL");
     await ensureColumn('messages', 'deleted', "deleted TINYINT(1) NOT NULL DEFAULT 0");
+    // --- Reações (emoji) e responder/citar mensagem ---
+    await ensureColumn('messages', 'reaction', "reaction VARCHAR(16) NULL");
+    await ensureColumn('messages', 'reply_to_id', "reply_to_id CHAR(36) NULL");
+    await ensureColumn('messages', 'reply_to_text', "reply_to_text VARCHAR(500) NULL");
+    await ensureColumn('messages', 'reply_to_sender_name', "reply_to_sender_name VARCHAR(120) NULL");
+    await ensureColumn('messages', 'contact_payload', "contact_payload TEXT NULL");
 
     // --- Atendimento: política de conversa por setor/departamento (null = padrão global) ---
     await ensureColumn('departments', 'session_mode', "session_mode VARCHAR(20) NULL");

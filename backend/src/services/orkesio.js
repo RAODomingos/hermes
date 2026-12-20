@@ -145,13 +145,14 @@ async function sendText(conn, { to, text, track_source = 'chatzap_crm', track_id
 
 // POST /messages genérico (texto e mídia). Campos do formato vão na raiz do corpo:
 // media: {type:'image'|'video'|'audio'|'voice'|'document'|'sticker', url|base64, text(legenda), mime_type, filename}
-async function sendMessage(conn, { to, type = 'text', text, base64, url, mime_type, filename, track_source = 'chatzap_crm', track_id, reply_to } = {}) {
+async function sendMessage(conn, { to, type = 'text', text, base64, url, mime_type, filename, contacts, track_source = 'chatzap_crm', track_id, reply_to } = {}) {
   const body = { to, type, track_source };
   if (text) body.text = text;
   if (base64) body.base64 = base64;
   if (url) body.url = url;
   if (mime_type) body.mime_type = mime_type;
   if (filename) body.filename = filename;
+  if (contacts) body.contacts = contacts;
   if (track_id) body.track_id = track_id;
   if (reply_to) body.reply_to = reply_to;
   // async:false -> resposta traz o resultado (sent/pending) ou o erro na hora,
@@ -178,6 +179,11 @@ async function pinMessage(conn, { message_id, pin = true, duration_days } = {}) 
   return inboxRequest(conn, '/messages/pin', { method: 'POST', body });
 }
 
+// POST /messages/reactions {message_id, emoji} — emoji "" tira a reação da inbox
+async function reactMessage(conn, { message_id, emoji }) {
+  return inboxRequest(conn, '/messages/reactions', { method: 'POST', body: { message_id: String(message_id), emoji: emoji || '' } });
+}
+
 // POST /messages/media {message_id, item?, transcribe?} -> {url (48h, sem token), mime_type}
 async function downloadMedia(conn, { message_id, item, transcribe } = {}) {
   const body = { message_id: String(message_id) };
@@ -188,6 +194,14 @@ async function downloadMedia(conn, { message_id, item, transcribe } = {}) {
 
 async function listChats(conn, { limit = 50, cursor, search } = {}) {
   return inboxRequest(conn, '/chats', { method: 'GET', query: { limit, cursor, search, sort: '-last_message_at' } });
+}
+
+// GET /chats/{chat_id}/picture -> { url } (link temporário; null quando não há foto visível)
+async function getChatPicture(conn, { chat_id, size = 'preview', force = false } = {}) {
+  return inboxRequest(conn, `/chats/${encodeURIComponent(String(chat_id))}/picture`, {
+    method: 'GET',
+    query: { size, ...(force ? { force: 'true' } : {}) },
+  });
 }
 
 async function listMessages(conn, { chat_id, limit = 50, cursor, after, category = 'conversation' } = {}) {
@@ -232,9 +246,11 @@ module.exports = {
   editMessage,
   deleteMessage,
   pinMessage,
+  reactMessage,
   downloadMedia,
   listChats,
   listMessages,
+  getChatPicture,
   createWebhook,
   listWebhooks,
   WEBHOOK_EVENTS,
