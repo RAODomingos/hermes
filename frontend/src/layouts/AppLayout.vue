@@ -74,6 +74,7 @@ async function pollUnreadForSound() {
       }
       if (increased) playAlertSound();
     }
+    totalUnread.value = list.reduce((sum, c) => sum + (c.unread || 0), 0);
     prevUnreadById = new Map(list.map((c) => [c.id, c.unread || 0]));
     alertBaselineReady = true;
   } catch { /* tenta de novo no próximo ciclo */ }
@@ -82,8 +83,75 @@ async function pollUnreadForSound() {
   }
 }
 
+// Tempo real (SSE) + selo de não lidas + título piscando + notificação do navegador
+const totalUnread = ref(0);
+const originalTitle = document.title;
+let realtimeSource = null;
+let titleFlashTimer = null;
+
+async function refreshUnreadTotal() {
+  try {
+    const { data } = await api.get('/conversations');
+    totalUnread.value = (Array.isArray(data) ? data : []).reduce((sum, c) => sum + (c.unread || 0), 0);
+  } catch { /* fires no próximo evento/polling */ }
+}
+function startTitleFlash() {
+  if (titleFlashTimer) return;
+  let on = false;
+  titleFlashTimer = setInterval(() => {
+    on = !on;
+    document.title = on ? `(${totalUnread.value}) Nova mensagem — ${originalTitle}` : originalTitle;
+  }, 1000);
+}
+function stopTitleFlash() {
+  if (titleFlashTimer) { clearInterval(titleFlashTimer); titleFlashTimer = null; }
+  document.title = originalTitle;
+}
+function onVisibilityChange() {
+  if (!document.hidden) stopTitleFlash();
+}
+function handleRealtimeEvent(evt) {
+  window.dispatchEvent(new CustomEvent('chatzap-realtime', { detail: evt }));
+  if (evt.type !== 'message.created' || !evt.conversationId) return;
+  refreshUnreadTotal();
+  if (evt.sender !== 'contact') return;
+  playAlertSound();
+  const currentConvId = route.path.startsWith('/conversations/') ? route.path.split('/')[2] : null;
+  if (currentConvId === evt.conversationId) return;
+  if (document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    try {
+      const n = new Notification('Nova mensagem no ChatZap', {
+        body: 'Uma nova mensagem chegou. Clique para abrir o atendimento.',
+        tag: 'chatzap-' + evt.conversationId,
+      });
+      n.onclick = () => { window.focus(); router.push('/conversations/' + evt.conversationId); n.close(); };
+    } catch { /* sem permissão/contexto */ }
+  }
+  startTitleFlash();
+}
+function disconnectRealtime() {
+  if (realtimeSource) {
+    try { realtimeSource.close(); } catch { /* já fechou */ }
+    realtimeSource = null;
+  }
+}
+function connectRealtime() {
+  disconnectRealtime();
+  const token = localStorage.getItem('chatzap_token') || '';
+  if (!token) return;
+  try {
+    realtimeSource = new EventSource(`/api/conversations/events/stream?token=${encodeURIComponent(token)}`);
+    realtimeSource.onmessage = (e) => {
+      try { handleRealtimeEvent(JSON.parse(e.data)); } catch { /* heartbeat/evento sem JSON */ }
+    };
+  } catch { /* polling continua como reserva */ }
+}
+
 onMounted(async () => {
   fetchAlertSettings();
+  refreshUnreadTotal();
+  connectRealtime();
+  document.addEventListener('visibilitychange', onVisibilityChange);
   pollUnreadForSound();
   alertPollTimer = setInterval(pollUnreadForSound, 20000);
   await nextTick();
@@ -92,9 +160,14 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (alertPollTimer) clearInterval(alertPollTimer);
+  disconnectRealtime();
+  stopTitleFlash();
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 
 watch(() => route.path, async () => {
+  stopTitleFlash();
+  refreshUnreadTotal();
   await nextTick();
   initTooltips();
 });
@@ -140,6 +213,7 @@ const initials = computed(() => {
             >
               <i :class="item.icon"></i>
               <span v-if="item.soon" class="soon-dot" title="Em breve"></span>
+              <span v-if="item.to === '/conversations' && totalUnread > 0" class="menu-unread-badge" :title="totalUnread + ' conversa(s) com não lidas'">{{ totalUnread > 99 ? '99+' : totalUnread }}</span>
             </RouterLink>
           </li>
 
@@ -196,5 +270,20 @@ const initials = computed(() => {
   height: 6px;
   border-radius: 50%;
   background: #ffb020;
+}
+.menu-unread-badge {
+  position: absolute;
+  top: 2px;
+  right: 6px;
+  min-width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  padding: 0 4px;
 }
 </style>

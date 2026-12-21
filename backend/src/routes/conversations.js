@@ -8,6 +8,8 @@ const { authRequired, JWT_SECRET } = require('../middleware/auth');
 const { resolveConnectionForConversation, getConnectionById } = require('./settings');
 const orkesio = require('../services/orkesio');
 const { ingestOrkesioMessage, ensureMediaUrl, MEDIA_TYPES } = require('../services/whatsappSync');
+const { getPresence, setAgentPresence, getAgentPresence, clearAgentPresence } = require('../services/presenceStore');
+const { publish: publishRealtime, subscribe: subscribeRealtime } = require('../services/realtime');
 
 const UPLOADS_DIR = path.join(__dirname, '..', '..', 'uploads');
 const MEDIA_SEND_TYPES = ['image', 'video', 'audio', 'voice', 'document', 'sticker'];
@@ -64,6 +66,7 @@ function mapMessage(m) {
     text: m.text,
     timestamp: m.timestamp,
     externalStatus: m.external_status || null,
+    sendError: m.send_error || null,
     waType: m.wa_type || 'text',
     mediaUrl: isLocalFile ? `/conversations/media/${m.id}` : (m.media_url || null),
     isLocalMedia: !!isLocalFile,
@@ -100,18 +103,39 @@ function extFrom(filename, mime) {
   return map[mime] || 'bin';
 }
 
+// Atribui a conversa a quem responder primeiro — só se ainda estiver sem responsável.
+async function assignIfUnassigned(conv, user) {
+  let assignedTo = conv.assigned_to || null;
+  let assigneeName = conv.assignee_name || null;
+  if (!assignedTo && user?.id) {
+    const result = await query(
+      'UPDATE conversations SET assigned_to = :uid WHERE id = :id AND assigned_to IS NULL',
+      { uid: user.id, id: conv.id }
+    );
+    if (result.affectedRows > 0) {
+      assignedTo = user.id;
+      assigneeName = user.name || null;
+    }
+  }
+  if (!assignedTo || !assigneeName) {
+    const rows = await query(
+      'SELECT c.assigned_to, u.name AS assignee_name FROM conversations c LEFT JOIN users u ON u.id = c.assigned_to WHERE c.id = :id LIMIT 1',
+      { id: conv.id }
+    ).catch(() => []);
+    if (rows[0]) {
+      assignedTo = rows[0].assigned_to || assignedTo;
+      assigneeName = rows[0].assignee_name || assigneeName;
+    }
+  }
+  return { assignedTo, assigneeName };
+}
+
 async function findMessage(conversationId, messageId) {
   const rows = await query(
     'SELECT * FROM messages WHERE id = :id AND conversation_id = :cid LIMIT 1',
     { id: messageId, cid: conversationId }
   );
   return rows[0] || null;
-}
-
-function deleteLocalFile(messageRow) {
-  if (!messageRow?.media_url || /^https?:\/\//i.test(messageRow.media_url)) return;
-  const file = path.join(UPLOADS_DIR, path.basename(messageRow.media_url));
-  fs.promises.unlink(file).catch(() => {});
 }
 
 const router = express.Router();
@@ -128,9 +152,11 @@ function mapConversation(row) {
     departmentId: row.department_id,
     assignedTo: row.assigned_to,
     status: row.status,
+    chatbot: !!row.chatbot,
     lastMessage: row.last_message || '',
     lastMessageAt: row.last_message_at,
     lastMessageSender: row.last_message_sender || null,
+    agentMessageCount: Number(row.agent_message_count || 0),
     unread: Number(row.unread || 0),
     createdAt: row.created_at,
     departmentName: row.department_name || null,
@@ -145,7 +171,8 @@ function mapConversation(row) {
 const baseSelect = `
   SELECT c.*, d.name AS department_name, d.color AS department_color, u.name AS assignee_name,
          w.name AS whatsapp_connection_name,
-         (SELECT m.sender FROM messages m WHERE m.conversation_id = c.id ORDER BY m.timestamp DESC LIMIT 1) AS last_message_sender
+         (SELECT m.sender FROM messages m WHERE m.conversation_id = c.id ORDER BY m.timestamp DESC LIMIT 1) AS last_message_sender,
+         (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.sender = 'agent') AS agent_message_count
   FROM conversations c
   LEFT JOIN departments d ON d.id = c.department_id
   LEFT JOIN users u ON u.id = c.assigned_to
@@ -220,6 +247,74 @@ router.get('/:id/customer-history', authRequired, async (req, res) => {
   res.json(list.slice(0, 10).map(mapConversation));
 });
 
+// Tempo real (SSE): browser EventSource não manda Authorization -> aceita ?token= (JWT)
+router.get('/events/stream', (req, res) => {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || String(req.query.token || '');
+  try {
+    jwt.verify(token, JWT_SECRET);
+  } catch {
+    return res.status(401).json({ error: 'Token inválido.' });
+  }
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 3000\n\n');
+  res.write('event: ready\ndata: ok\n\n');
+  const unsubscribe = subscribeRealtime((evt) => {
+    try { res.write(`data: ${JSON.stringify(evt)}\n\n`); } catch { /* cliente desconectou */ }
+  });
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { /* cliente desconectou */ }
+  }, 25000);
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+    try { res.end(); } catch { /* já fechou */ }
+  });
+});
+
+// Presença do contato ("digitando"/"gravando áudio") + de outro atendente nesta conversa
+router.get('/:id/presence', authRequired, async (req, res) => {
+  res.json({ state: getPresence(req.params.id), agent: getAgentPresence(req.params.id, req.user.id) });
+});
+
+// Presença interna: atendente avisando os outros que está digitando/gravando aqui
+router.post('/:id/agent-presence', authRequired, async (req, res) => {
+  const state = String(req.body?.state || '');
+  if (!['typing', 'recording', 'paused'].includes(state)) {
+    return res.status(400).json({ error: 'state deve ser typing, recording ou paused.' });
+  }
+  if (state === 'paused') clearAgentPresence(req.params.id, req.user.id);
+  else setAgentPresence(req.params.id, req.user, state);
+  publishRealtime('agent-presence', { conversationId: req.params.id, userId: req.user.id, userName: req.user.name || 'Atendente', state });
+  res.json({ ok: true });
+});
+
+// Avisa o contato que o atendente está digitando/gravando (POST /chats/presence da Orkesio)
+router.post('/:id/presence', authRequired, async (req, res) => {
+  const state = String(req.body?.state || '');
+  if (!['typing', 'recording', 'paused'].includes(state)) {
+    return res.status(400).json({ error: 'state deve ser typing, recording ou paused.' });
+  }
+  const convRows = await query('SELECT * FROM conversations WHERE id = :id LIMIT 1', { id: req.params.id });
+  if (convRows.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  const conv = convRows[0];
+  const chatId = conv.external_chat_id || (conv.contact_phone || '').replace(/\D/g, '');
+  const conn = await resolveConnectionForConversation(conv);
+  if (!chatId || !conn || !conn.enabled || !conn.autoSend) {
+    return res.json({ ok: false, skipped: true });
+  }
+  try {
+    await orkesio.sendChatPresence(conn, { chat_id: chatId, state, duration_ms: state === 'paused' ? 1000 : 10000 });
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message, code: err.code || null, upstreamStatus: err.upstreamStatus || null });
+  }
+});
+
 // Busca/ atualiza a foto do contato no WhatsApp (GET /chats/{id}/picture) e propaga ao cliente.
 router.post('/:id/refresh-avatar', authRequired, async (req, res) => {
   const rows = await query(`${baseSelect} WHERE c.id = :id LIMIT 1`, { id: req.params.id });
@@ -284,7 +379,7 @@ router.patch('/:id', authRequired, async (req, res) => {
   const existing = await query('SELECT * FROM conversations WHERE id = :id LIMIT 1', { id: req.params.id });
   if (existing.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
 
-  const { status, departmentId, assignedTo, unread, whatsappConnectionId, contactName, contactPhone, contactEmail, customerNote, tags } = req.body || {};
+  const { status, departmentId, assignedTo, unread, whatsappConnectionId, contactName, contactPhone, contactEmail, customerNote, tags, chatbot } = req.body || {};
   const fields = [];
   const params = { id: req.params.id };
   // Campos do cliente (e-mail/foto/nota): propagam para todas as conversas do mesmo telefone
@@ -296,6 +391,7 @@ router.patch('/:id', authRequired, async (req, res) => {
   if (assignedTo !== undefined) { fields.push('assigned_to = :assigned_to'); params.assigned_to = assignedTo || null; }
   if (unread !== undefined) { fields.push('unread = :unread'); params.unread = Number(unread); }
   if (whatsappConnectionId !== undefined) { fields.push('whatsapp_connection_id = :whatsapp_connection_id'); params.whatsapp_connection_id = whatsappConnectionId || null; }
+  if (chatbot !== undefined) { fields.push('chatbot = :chatbot'); params.chatbot = chatbot ? 1 : 0; }
 
   if (contactEmail !== undefined) {
     const email = String(contactEmail || '').trim();
@@ -360,9 +456,7 @@ router.get('/:id/messages', authRequired, async (req, res) => {
   if (conv.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
 
   const messages = await query(
-    `SELECT id, conversation_id, sender, sender_name, text, timestamp, external_message_id, external_status,
-            wa_type, media_url, mime_type, filename, media_size, pinned, pinned_until, edited_at, deleted
-     FROM messages WHERE conversation_id = :id ORDER BY timestamp ASC`,
+    'SELECT * FROM messages WHERE conversation_id = :id ORDER BY timestamp ASC',
     { id: req.params.id }
   );
 
@@ -423,7 +517,7 @@ router.post('/:id/messages', authRequired, async (req, res) => {
     if (!target) return res.status(400).json({ error: 'Mensagem respondida não encontrada.' });
     replySnapshot = {
       id: target.id,
-      text: target.deleted ? 'Mensagem apagada' : String(target.text || '').slice(0, 500),
+      text: String(target.text || '').slice(0, 500),
       senderName: target.sender_name || '',
       // Apagada: a API não aceita reply_to nela — a citação fica só no CRM
       externalId: target.deleted ? null : (target.external_message_id || null),
@@ -465,6 +559,9 @@ router.post('/:id/messages', authRequired, async (req, res) => {
     msg
   );
 
+  // Primeiro atendente a responder assume a conversa (se ainda não tiver responsável)
+  const assignment = await assignIfUnassigned(conv, req.user).catch(() => ({ assignedTo: conv.assigned_to || null, assigneeName: null }));
+
   const preview = text || storedText;
   const nextStatus = conv.status === 'closed' ? 'open' : conv.status;
   await query(
@@ -495,7 +592,7 @@ router.post('/:id/messages', authRequired, async (req, res) => {
       whatsappSend = { ok: true, id: data?.id || null, status: data?.status || null, connectionId: conn.id };
       if (data?.id) {
         await query(
-          'UPDATE messages SET external_message_id = :ext, external_status = :st WHERE id = :id',
+          'UPDATE messages SET external_message_id = :ext, external_status = :st, send_error = NULL WHERE id = :id',
           { ext: data.id, st: data.status || null, id: msg.id }
         );
       }
@@ -506,10 +603,89 @@ router.post('/:id/messages', authRequired, async (req, res) => {
   } catch (err) {
     console.error('[orkesio] send error:', err.message);
     whatsappSend = { ok: false, error: err.message, code: err.code || null };
+    // Marca a falha para o botão "Reenviar" aparecer (e o motivo ficar no tooltip).
+    await query(
+      'UPDATE messages SET external_status = :st, send_error = :err WHERE id = :id',
+      { st: 'failed', err: String(err.message || 'Falha no envio').slice(0, 500), id: msg.id }
+    ).catch(() => {});
   }
 
   const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: msg.id });
-  res.status(201).json({ ...mapMessage(rows[0]), whatsappSend });
+  publishRealtime('message.created', { conversationId: conv.id, messageId: msg.id, sender: 'agent' });
+  res.status(201).json({ ...mapMessage(rows[0]), whatsappSend, assignedTo: assignment.assignedTo, assigneeName: assignment.assigneeName });
+});
+
+// Reenviar mensagem que falhou no WhatsApp (mesma linha local, novo envio via Orkesio)
+router.post('/:id/messages/:messageId/resend', authRequired, async (req, res) => {
+  const convRows = await query('SELECT * FROM conversations WHERE id = :id LIMIT 1', { id: req.params.id });
+  if (convRows.length === 0) return res.status(404).json({ error: 'Conversa não encontrada.' });
+  const conv = convRows[0];
+  const message = await findMessage(conv.id, req.params.messageId);
+  if (!message) return res.status(404).json({ error: 'Mensagem não encontrada.' });
+  if (message.sender !== 'agent') return res.status(403).json({ error: 'Só é possível reenviar mensagens do atendente.' });
+  if (message.deleted) return res.status(400).json({ error: 'Mensagem apagada não pode ser reenviada.' });
+  if (message.external_status && message.external_status !== 'failed') {
+    return res.status(409).json({ error: 'Esta mensagem já foi enviada (status: ' + message.external_status + ').' });
+  }
+
+  const conn = await resolveConnectionForConversation(conv);
+  const to = conv.external_chat_id || (conv.contact_phone || '').replace(/\D/g, '');
+  if (!conn || !conn.enabled || !conn.autoSend || !to) {
+    return res.status(502).json({ error: 'Nenhuma conexão WhatsApp disponível para reenviar.' });
+  }
+
+  let contactPayload = null;
+  try { contactPayload = message.contact_payload ? JSON.parse(message.contact_payload) : null; } catch { contactPayload = null; }
+  const caption = /^\[.*\]$/.test(String(message.text || '').trim()) ? undefined : (message.text || undefined);
+
+  let base64;
+  let remoteUrl;
+  if (message.media_url && /^https?:\/\//i.test(message.media_url)) {
+    remoteUrl = message.media_url;
+  } else if (message.media_url) {
+    try {
+      const buf = await fs.promises.readFile(path.join(UPLOADS_DIR, path.basename(message.media_url)));
+      base64 = buf.toString('base64');
+    } catch {
+      return res.status(400).json({ error: 'Arquivo local da mídia não encontrado para reenviar.' });
+    }
+  }
+
+  let replyExternalId;
+  if (message.reply_to_id) {
+    const target = await findMessage(conv.id, message.reply_to_id).catch(() => null);
+    if (target && !target.deleted && target.external_message_id) replyExternalId = target.external_message_id;
+  }
+
+  try {
+    const data = await orkesio.sendMessage(conn, {
+      to,
+      type: message.wa_type,
+      text: message.wa_type === 'contacts' ? undefined : caption,
+      base64,
+      url: remoteUrl,
+      mime_type: message.mime_type || undefined,
+      filename: message.filename || undefined,
+      contacts: contactPayload ? [{ name: contactPayload.name, phones: [{ number: contactPayload.phone }] }] : undefined,
+      reply_to: replyExternalId,
+      track_source: 'chatzap_crm',
+      track_id: message.id,
+    });
+    await query(
+      'UPDATE messages SET external_message_id = :ext, external_status = :st, send_error = NULL WHERE id = :id',
+      { ext: data?.id || null, st: data?.status || 'sent', id: message.id }
+    );
+    const assignment = await assignIfUnassigned(conv, req.user).catch(() => ({ assignedTo: conv.assigned_to || null, assigneeName: null }));
+    const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: message.id });
+    publishRealtime('message.status', { conversationId: conv.id, messageId: message.id });
+    res.json({ ...mapMessage(rows[0]), whatsappSend: { ok: true, id: data?.id || null, status: data?.status || null }, assignedTo: assignment.assignedTo, assigneeName: assignment.assigneeName });
+  } catch (err) {
+    await query(
+      'UPDATE messages SET external_status = :st, send_error = :err WHERE id = :id',
+      { st: 'failed', err: String(err.message || 'Falha no envio').slice(0, 500), id: message.id }
+    ).catch(() => {});
+    return res.status(err.status || 502).json({ error: `Falha ao reenviar: ${err.message}`, code: err.code || null, upstreamStatus: err.upstreamStatus || null });
+  }
 });
 
 // Editar mensagem (PATCH /messages na Orkesio p/ mensagens nossas com id externo;
@@ -539,6 +715,7 @@ router.patch('/:id/messages/:messageId', authRequired, async (req, res) => {
 
   await query('UPDATE messages SET text = :text, edited_at = NOW() WHERE id = :id', { text, id: message.id });
   const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: message.id });
+  publishRealtime('message.updated', { conversationId: conv.id, messageId: message.id });
   res.json({ ...mapMessage(rows[0]), whatsappEdit });
 });
 
@@ -569,6 +746,7 @@ router.patch('/:id/messages/:messageId/reaction', authRequired, async (req, res)
 
   await query('UPDATE messages SET reaction = :reaction WHERE id = :id', { reaction: next, id: message.id });
   const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: message.id });
+  publishRealtime('message.reaction', { conversationId: convRows[0].id, messageId: message.id });
   res.json({ ...mapMessage(rows[0]), whatsappReaction });
 });
 
@@ -594,12 +772,13 @@ router.delete('/:id/messages/:messageId', authRequired, async (req, res) => {
     }
   }
 
-  deleteLocalFile(message);
+  // Preserva texto/mídia no CRM (auditoria): só marca como apagada — a tela exibe o selo vermelho + conteúdo.
   await query(
-    `UPDATE messages SET deleted = 1, pinned = 0, pinned_until = NULL, text = :text, media_url = NULL WHERE id = :id`,
-    { text: 'Mensagem apagada', id: message.id }
+    'UPDATE messages SET deleted = 1, pinned = 0, pinned_until = NULL WHERE id = :id',
+    { id: message.id }
   );
   const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: message.id });
+  publishRealtime('message.updated', { conversationId: conv.id, messageId: message.id });
   res.json({ ...mapMessage(rows[0]), whatsappDelete });
 });
 
@@ -645,6 +824,7 @@ router.post('/:id/messages/:messageId/pin', authRequired, async (req, res) => {
     id: message.id,
   });
   const rows = await query('SELECT * FROM messages WHERE id = :id LIMIT 1', { id: message.id });
+  publishRealtime('message.updated', { conversationId: conv.id, messageId: message.id });
   res.json({ ...mapMessage(rows[0]), whatsappPin });
 });
 
@@ -664,15 +844,24 @@ router.get('/:id/messages/:messageId/media-url', authRequired, async (req, res) 
   if (!message.external_message_id) {
     return res.json({ url: `/conversations/media/${message.id}`, local: true });
   }
+  // Apagada: não tenta renovar (a API pode recusar) — devolve o que está guardado no CRM.
+  if (message.deleted && message.media_url) {
+    return res.json({ url: message.media_url, local: !/^https?:\/\//i.test(message.media_url) });
+  }
   const conn = await resolveConnectionForConversation(conv);
   if (!conn) return res.status(400).json({ error: 'Nenhuma conexão WhatsApp configurada.' });
+  const oldUrl = message.media_url || null;
   try {
     // força renovar o link (48h): limpa a URL guardada antes de pedir outra
     await query('UPDATE messages SET media_url = NULL WHERE id = :id', { id: message.id });
     const url = await ensureMediaUrl(conn, { ...message, wa_type: message.wa_type });
-    if (!url) return res.status(502).json({ error: 'Orkesio não retornou a mídia (pode ter expirado no WhatsApp).' });
+    if (!url) {
+      if (oldUrl) await query('UPDATE messages SET media_url = :url WHERE id = :id', { url: oldUrl, id: message.id }).catch(() => {});
+      return res.status(502).json({ error: 'Orkesio não retornou a mídia (pode ter expirado no WhatsApp).' });
+    }
     res.json({ url, local: false });
   } catch (err) {
+    if (oldUrl) await query('UPDATE messages SET media_url = :url WHERE id = :id', { url: oldUrl, id: message.id }).catch(() => {});
     res.status(err.status || 502).json({ error: err.message, code: err.code || null, upstreamStatus: err.upstreamStatus || null });
   }
 });

@@ -6,10 +6,11 @@
 const { query } = require('../db');
 
 const KEY = 'alerts';
-const DEFAULTS = { soundEnabled: true, yellowAfterMinutes: 5, redAfterMinutes: 15 };
+const DEFAULTS = { soundEnabled: true, yellowAfterMinutes: 5, redAfterMinutes: 15, escalationEnabled: true };
 
 function normalize(raw = {}) {
   const soundEnabled = raw.soundEnabled !== false;
+  const escalationEnabled = raw.escalationEnabled !== false;
   let yellow = Math.round(Number(raw.yellowAfterMinutes ?? DEFAULTS.yellowAfterMinutes));
   if (!Number.isFinite(yellow)) yellow = DEFAULTS.yellowAfterMinutes;
   yellow = Math.min(1440, Math.max(1, yellow));

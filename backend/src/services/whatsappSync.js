@@ -83,8 +83,9 @@ const MEDIA_TYPES = ['image', 'video', 'video_note', 'audio', 'voice', 'document
 function textForMessage(msg) {
   if (!msg) return null;
   if (msg.category && msg.category !== 'conversation' && msg.category !== 'unsent') return null;
-  if (msg.deleted) return '[Mensagem apagada]';
+  // Deletada no WhatsApp mas com conteúdo no payload: preserva o texto (CRM mantém o registro).
   if (msg.text && String(msg.text).trim()) return String(msg.text);
+  if (msg.deleted) return '[Mensagem apagada]';
   const t = msg.type || '';
   if (t in TYPE_PLACEHOLDER) return TYPE_PLACEHOLDER[t];
   if (t === 'text') return null;
@@ -259,7 +260,7 @@ async function resolveReplyFields(conversation, msg) {
     if (rows[0]) {
       localId = rows[0].id;
       senderName = senderName || rows[0].sender_name || '';
-      text = rows[0].deleted ? 'Mensagem apagada' : (text || rows[0].text || '');
+      text = text || rows[0].text || '';
     }
   }
   return {

@@ -42,6 +42,7 @@ const messagesEnd = ref(null);
 const nowTick = ref(Date.now());
 let tickTimer = null;
 let pollTimer = null;
+let presenceTimer = null;
 let polling = false;
 let pollBaselineReady = false;
 // Reações (emoji) e responder/citar mensagem
@@ -50,6 +51,9 @@ const openReactionId = ref(null);
 const pendingReply = ref(null);
 const composerInput = ref(null);
 const flashReplyId = ref(null);
+const resendingId = ref(null);
+const contactPresence = ref(null); // 'typing' | 'recording' | null (do contato, via polling)
+const agentPresence = ref(null); // outro atendente digitando/gravando aqui: {userId,userName,state}
 let flashReplyTimer = null;
 
 function deptFilterKey() {
@@ -66,6 +70,75 @@ function loadStoredDeptIds() {
 }
 // Seleção de departamentos persiste por usuário (localStorage)
 const filters = ref({ q: '', status: '', departmentIds: loadStoredDeptIds(), whatsappConnectionId: '' });
+// Abas da lista: Abertas (não concluídas) · Aguardando (nova, sem resposta do atendente) · Chatbot · Concluídas
+const LIST_TABS = [
+  { id: 'open', label: 'Abertas', icon: 'ri-message-3-line' },
+  { id: 'waiting', label: 'Aguardando', icon: 'ri-time-line' },
+  { id: 'chatbot', label: 'Chatbot', icon: 'ri-robot-line' },
+  { id: 'closed', label: 'Concluídas', icon: 'ri-check-double-line' },
+];
+function listTabKey() {
+  try {
+    const u = JSON.parse(localStorage.getItem('chatzap_user') || '{}');
+    return `chatzap_conv_list_tab:${u?.id || 'anon'}`;
+  } catch { return 'chatzap_conv_list_tab:anon'; }
+}
+function loadStoredListTab() {
+  try {
+    const v = localStorage.getItem(listTabKey());
+    return LIST_TABS.some((t) => t.id === v) ? v : 'open';
+  } catch { return 'open'; }
+}
+const activeListTab = ref(loadStoredListTab());
+watch(activeListTab, (v) => {
+  try { localStorage.setItem(listTabKey(), v); } catch { /* storage indisponível */ }
+});
+const showListFilters = ref(false);
+const activeFilterCount = computed(() => (filters.value.departmentIds?.length || 0) + (filters.value.whatsappConnectionId ? 1 : 0));
+function isAwaitingConversation(c) {
+  // Aba Aguardando: somente conversa nova (o cliente falou por último e nenhum atendente respondeu ainda)
+  return c.status !== 'closed' && c.lastMessageSender === 'contact' && !(c.agentMessageCount > 0);
+}
+function matchesListTab(c, tab = activeListTab.value) {
+  if (tab === 'waiting') return isAwaitingConversation(c);
+  if (tab === 'chatbot') return !!c.chatbot;
+  if (tab === 'closed') return c.status === 'closed';
+  return c.status !== 'closed';
+}
+const tabCounts = computed(() => {
+  const counts = { open: 0, waiting: 0, chatbot: 0, closed: 0 };
+  for (const c of conversations.value) {
+    if (c.status !== 'closed') counts.open++;
+    if (isAwaitingConversation(c)) counts.waiting++;
+    if (c.chatbot) counts.chatbot++;
+    if (c.status === 'closed') counts.closed++;
+  }
+  return counts;
+});
+const displayedConversations = computed(() => conversations.value.filter((c) => matchesListTab(c)));
+function clearListFilters() {
+  filters.value.departmentIds = [];
+  filters.value.whatsappConnectionId = '';
+  loadConversations();
+}
+// Balão de filtros: fecha ao clicar fora ou no Esc
+function closeListFiltersOnOutside(event) {
+  if (!showListFilters.value) return;
+  const t = event.target;
+  if (t.closest && (t.closest('.list-filter-popover') || t.closest('.list-filter-btn'))) return;
+  showListFilters.value = false;
+}
+function onListFiltersKeydown(event) {
+  if (event.key === 'Escape') showListFilters.value = false;
+}
+onMounted(() => {
+  document.addEventListener('click', closeListFiltersOnOutside);
+  document.addEventListener('keydown', onListFiltersKeydown);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeListFiltersOnOutside);
+  document.removeEventListener('keydown', onListFiltersKeydown);
+});
 const showNew = ref(false);
 const newConv = ref({ contactName: '', contactPhone: '', departmentId: '', whatsappConnectionId: '' });
 const creating = ref(false);
@@ -378,6 +451,8 @@ async function openConversation(id) {
   openReactionId.value = null;
   pendingContact.value = null;
   showContactPicker.value = false;
+  contactPresence.value = null;
+  agentPresence.value = null;
   if (route.params.id !== id) router.replace('/conversations/' + id);
   loadingMessages.value = true;
   try {
@@ -564,14 +639,17 @@ async function startRecording() {
   };
   mediaRecorder.start();
   isRecording.value = true;
+  notifyPresence('recording');
   recordingSeconds.value = 0;
   recordingTimer = setInterval(() => { recordingSeconds.value += 1; }, 1000);
 }
 function stopRecording() {
+  notifyPresence('paused');
   if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
   else { stopStreamTracks(); isRecording.value = false; }
 }
 function cancelRecording() {
+  notifyPresence('paused');
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     mediaRecorder.onstop = null;
     mediaRecorder.stop();
@@ -585,6 +663,7 @@ onBeforeUnmount(() => {
   cancelRecording();
   if (tickTimer) clearInterval(tickTimer);
   if (pollTimer) clearInterval(pollTimer);
+  if (presenceTimer) clearInterval(presenceTimer);
 });
 
 function scrollBottom() {
@@ -609,6 +688,7 @@ async function sendMessage() {
     messages.value.push(data);
     pendingReply.value = null;
     pendingContact.value = null;
+    if (typingNotified) { typingNotified = false; notifyPresence('paused'); }
     if (data.whatsappSend && !data.whatsappSend.ok && !data.whatsappSend.skipped) {
       sendError.value = 'Mensagem salva no CRM, mas falhou no WhatsApp: ' + (data.whatsappSend.error || 'erro desconhecido');
     }
@@ -619,6 +699,10 @@ async function sendMessage() {
       conv.lastMessage = data.text;
       conv.lastMessageAt = data.timestamp;
       if (conv.status === 'closed') conv.status = 'open';
+      if (data.assignedTo !== undefined) {
+        conv.assignedTo = data.assignedTo;
+        if (data.assigneeName) conv.assigneeName = data.assigneeName;
+      }
     }
     conversations.value.sort((a, b) => new Date(b.lastMessageAt || b.createdAt) - new Date(a.lastMessageAt || a.createdAt));
     await nextTick();
@@ -627,6 +711,94 @@ async function sendMessage() {
     sending.value = false;
   }
 }
+
+// --- Reenviar mensagem que falhou no WhatsApp ---
+async function resendMessage(m) {
+  if (!m || resendingId.value || m.sender !== 'agent' || m.externalStatus !== 'failed') return;
+  resendingId.value = m.id;
+  sendError.value = '';
+  try {
+    const { data } = await api.post(`/conversations/${activeId.value}/messages/${m.id}/resend`, {});
+    const idx = messages.value.findIndex((x) => x.id === m.id);
+    if (idx >= 0) messages.value[idx] = { ...messages.value[idx], ...data };
+    if (data.assignedTo !== undefined) {
+      const conv = conversations.value.find((c) => c.id === activeId.value);
+      if (conv) {
+        conv.assignedTo = data.assignedTo;
+        if (data.assigneeName) conv.assigneeName = data.assigneeName;
+      }
+    }
+    if (data.whatsappSend && !data.whatsappSend.ok && !data.whatsappSend.skipped) {
+      sendError.value = 'Reenvio falhou no WhatsApp: ' + (data.whatsappSend.error || 'erro desconhecido');
+    }
+  } catch (err) {
+    sendError.value = err.response?.data?.error || err.response?.data?.message || 'Não foi possível reenviar a mensagem.';
+  } finally {
+    resendingId.value = null;
+  }
+}
+
+// --- Presença: avisar o contato (digitando/gravando) e saber a do contato ---
+let lastTypingSentAt = 0;
+let typingNotified = false;
+function notifyPresence(state) {
+  if (!activeId.value) return;
+  // Cliente vê digitando/gravando no WhatsApp dele...
+  api.post(`/conversations/${activeId.value}/presence`, { state }).catch(() => {});
+  // ...e a equipe vê neste CRM via SSE/polling de presença interna.
+  api.post(`/conversations/${activeId.value}/agent-presence`, { state }).catch(() => {});
+}
+function onComposerInput() {
+  if (!activeId.value) return;
+  if (newMessage.value.trim()) {
+    const now = Date.now();
+    if (now - lastTypingSentAt >= 8000) {
+      lastTypingSentAt = now;
+      typingNotified = true;
+      notifyPresence('typing');
+    }
+  } else if (typingNotified) {
+    typingNotified = false;
+    notifyPresence('paused');
+  }
+}
+async function pollPresence() {
+  if (!activeId.value || loadingMessages.value) return;
+  try {
+    const { data } = await api.get(`/conversations/${activeId.value}/presence`);
+    const next = data?.state || null;
+    const was = contactPresence.value;
+    contactPresence.value = next;
+    agentPresence.value = data?.agent || null;
+    if (!was && next) {
+      const container = document.querySelector('.chat-conversation');
+      if (container && container.scrollHeight - container.scrollTop - container.clientHeight < 160) {
+        await nextTick();
+        scrollBottom();
+      }
+    }
+  } catch { /* silencioso */ }
+}
+
+// Tempo real (SSE via AppLayout): qualquer evento de mensagem/presença atualiza esta tela na hora.
+function onRealtimeEvent(event) {
+  const evt = event.detail || {};
+  if (evt.type === 'agent-presence') {
+    if (evt.conversationId === activeId.value) {
+      agentPresence.value = evt.state === 'paused' ? null : { userId: evt.userId, userName: evt.userName, state: evt.state };
+    }
+    return;
+  }
+  if (evt.type === 'presence') {
+    if (evt.conversationId === activeId.value) pollPresence();
+    return;
+  }
+  if (evt.type && evt.type.startsWith('message.')) {
+    pollForNewMessages();
+  }
+}
+onMounted(() => window.addEventListener('chatzap-realtime', onRealtimeEvent));
+onBeforeUnmount(() => window.removeEventListener('chatzap-realtime', onRealtimeEvent));
 
 function startEdit(m) {
   if (!m || m.sender !== 'agent' || m.deleted || m.waType === 'contacts') return;
@@ -696,7 +868,6 @@ async function reactToMessage(m, emoji) {
 // --- Responder/citar mensagem ---
 function quoteText(m) {
   if (!m) return '';
-  if (m.deleted) return 'Mensagem apagada';
   if (isMedia(m)) {
     if (hasCaption(m)) return m.text;
     return { image: '[Foto]', video: '[Vídeo]', video_note: '[Vídeo]', audio: '[Áudio]', voice: '[Áudio]', document: '[Documento]', sticker: '[Figurinha]', contacts: '[Contato]' }[m.waType] || m.filename || '[Mídia]';
@@ -1165,6 +1336,7 @@ onMounted(async () => {
   fetchAlertSettings();
   tickTimer = setInterval(() => { nowTick.value = Date.now(); }, 30000);
   pollTimer = setInterval(pollForNewMessages, 15000);
+  presenceTimer = setInterval(pollPresence, 4000);
   await loadMeta();
   // Remove setores que não existem mais da seleção salva
   const valid = new Set(departments.value.map((d) => d.id));
@@ -1191,7 +1363,7 @@ onMounted(async () => {
               </button>
             </div>
 
-            <div class="search-box chat-search-box">
+            <div class="search-box chat-search-box position-relative">
               <div class="input-group mb-2 rounded-3">
                 <span class="input-group-text text-muted bg-light pe-1 ps-3">
                   <i class="ri-search-line search-icon font-size-18"></i>
@@ -1203,17 +1375,14 @@ onMounted(async () => {
                   class="form-control bg-light"
                   placeholder="Buscar conversas..."
                 />
+                <button type="button" class="btn btn-light border list-filter-btn" :class="{ active: showListFilters }" title="Filtros (setor e conexão)" @click="showListFilters = !showListFilters">
+                  <i class="ri-filter-3-line"></i>
+                  <span v-if="activeFilterCount" class="list-filter-count">{{ activeFilterCount }}</span>
+                </button>
               </div>
-            </div>
-
-            <div class="d-flex gap-2 mb-2">
-              <select v-model="filters.status" @change="loadConversations" class="form-select form-select-sm bg-light">
-                <option value="">Status</option>
-                <option value="open">Abertos</option>
-                <option value="pending">Pendentes</option>
-                <option value="closed">Fechados</option>
-              </select>
-              <div class="dropdown flex-grow-1" style="min-width:0;">
+              <div v-if="showListFilters" class="list-filter-popover">
+              <label class="form-label small text-muted mb-1">Setor</label>
+              <div class="dropdown" style="min-width:0;">
                 <button type="button" class="btn btn-light btn-sm w-100 dropdown-toggle d-flex justify-content-between align-items-center" style="height:31px;font-size:.8203125rem;line-height:1.5;padding-top:.25rem;padding-bottom:.25rem;" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">
                   <span class="text-truncate">{{ departmentFilterLabel }}</span>
                 </button>
@@ -1232,10 +1401,22 @@ onMounted(async () => {
                   </li>
                 </ul>
               </div>
+              <label v-if="connections.length" class="form-label small text-muted mt-2 mb-1">Conexão</label>
               <select v-if="connections.length" v-model="filters.whatsappConnectionId" @change="loadConversations" class="form-select form-select-sm bg-light">
-                <option value="">Conexão</option>
+                <option value="">Todas as conexões</option>
                 <option v-for="w in connections" :key="w.id" :value="w.id">{{ w.name }}</option>
               </select>
+              <div class="d-flex justify-content-between align-items-center mt-2">
+                <button type="button" class="btn btn-link btn-sm text-danger px-0" :disabled="!activeFilterCount" @click="clearListFilters">Limpar filtros</button>
+                <button type="button" class="btn btn-sm btn-primary" @click="showListFilters = false">Concluir</button>
+              </div>
+              </div>
+            </div>
+
+            <div class="conv-list-tabs" role="tablist" aria-label="Filas de atendimento">
+              <button v-for="tab in LIST_TABS" :key="tab.id" type="button" class="conv-list-tab" :class="{ active: activeListTab === tab.id }" role="tab" :aria-selected="activeListTab === tab.id" @click="activeListTab = tab.id">
+                <span class="tab-label">{{ tab.label }}</span><span class="tab-count" :class="{ 'tab-count-alert': tab.id === 'waiting' && tabCounts.waiting > 0 }">{{ tabCounts[tab.id] }}</span>
+              </button>
             </div>
           </div>
 
@@ -1247,18 +1428,18 @@ onMounted(async () => {
                 <div class="spinner-border text-primary" role="status"><span class="visually-hidden">Carregando...</span></div>
               </div>
 
-              <div v-else-if="conversations.length === 0" class="text-center py-5 px-3">
+              <div v-else-if="displayedConversations.length === 0" class="text-center py-5 px-3">
                 <div class="avatar-lg mx-auto mb-3">
                   <span class="avatar-title rounded-circle bg-light text-muted" style="width:64px;height:64px;display:inline-flex;align-items:center;justify-content:center;">
                     <i class="ri-chat-2-line font-size-24"></i>
                   </span>
                 </div>
                 <h6 class="text-muted">Nenhuma conversa encontrada</h6>
-                <p class="text-muted small mb-0">Ajuste os filtros ou crie uma nova conversa.</p>
+                <p class="text-muted small mb-0">{{ conversations.length ? 'Nenhuma conversa nesta aba. Troque de aba ou ajuste os filtros.' : 'Ajuste os filtros ou crie uma nova conversa.' }}</p>
               </div>
 
               <ul v-else class="list-unstyled chat-list chat-user-list mb-0">
-                <li v-for="c in conversations" :key="c.id" :class="{ active: activeId === c.id, 'alert-green': alertLevelFor(c, alertSettings, nowTick) === 'green', 'alert-yellow': alertLevelFor(c, alertSettings, nowTick) === 'yellow', 'alert-red': alertLevelFor(c, alertSettings, nowTick) === 'red' }">
+                <li v-for="c in displayedConversations" :key="c.id" :class="{ active: activeId === c.id, 'alert-green': alertLevelFor(c, alertSettings, nowTick) === 'green', 'alert-yellow': alertLevelFor(c, alertSettings, nowTick) === 'yellow', 'alert-red': alertLevelFor(c, alertSettings, nowTick) === 'red' }">
                   <a href="#" @click.prevent="openConversation(c.id)">
                     <div class="d-flex">
                       <div class="chat-user-img online align-self-center me-3 ms-0">
@@ -1270,7 +1451,7 @@ onMounted(async () => {
                       </div>
 
                       <div class="flex-grow-1 overflow-hidden">
-                        <h5 class="text-truncate font-size-15 mb-1">{{ c.contactName }}</h5>
+                        <h5 class="text-truncate font-size-15 mb-1">{{ c.contactName }}<i v-if="c.chatbot" class="ri-robot-line text-success ms-1" title="Atendimento por chatbot"></i></h5>
                         <p class="chat-user-message text-truncate mb-0">{{ c.lastMessage || 'Sem mensagens' }}</p>
                         <small class="d-flex align-items-center gap-2 text-muted mt-1 min-w-0" style="font-size:11px;">
                           <span v-if="c.whatsappConnectionName || c.externalChatId" class="d-inline-flex align-items-center gap-1 text-success flex-shrink-0" :title="c.whatsappConnectionName ? 'WhatsApp • ' + c.whatsappConnectionName : 'WhatsApp'">
@@ -1331,7 +1512,7 @@ onMounted(async () => {
                         <a href="#" class="text-reset user-profile-show" @click.prevent="showProfile = !showProfile">{{ activeConversation.contactName }}</a>
                         <i class="ri-record-circle-fill font-size-10 text-success d-inline-block ms-1"></i><button type="button" class="btn btn-link p-0 text-decoration-none conv-header-id" :title="`ID: ${activeConversation.id} — clique para copiar`" @click="copyConversationId"><span class="text-muted fw-normal mx-1">|</span>#{{ shortId(activeConversation.id) }} <i :class="copiedId ? 'ri-check-line text-success' : 'ri-file-copy-line'"></i></button>
                       </h5>
-                      <p class="text-muted text-truncate mb-0 conv-header-meta" :title="`Atribuído a: ${activeConversation.assigneeName || 'Não atribuído'} | Setor: ${activeConversation.departmentName || 'Sem setor'}`">Atribuído a: {{ activeConversation.assigneeName || 'Não atribuído' }} <span class="mx-1">|</span> Setor: {{ activeConversation.departmentName || 'Sem setor' }}<template v-if="alertLevelFor(activeConversation, alertSettings, nowTick)"><span class="mx-1">|</span><span class="badge alert-badge align-middle" :class="{ 'bg-success-subtle text-success border border-success-subtle': alertLevelFor(activeConversation, alertSettings, nowTick) === 'green', 'bg-warning-subtle text-warning border border-warning-subtle': alertLevelFor(activeConversation, alertSettings, nowTick) === 'yellow', 'bg-danger-subtle text-danger border border-danger-subtle': alertLevelFor(activeConversation, alertSettings, nowTick) === 'red' }" :title="alertLevelFor(activeConversation, alertSettings, nowTick) === 'green' ? 'Conversa nova aguardando resposta' : `Sem resposta do atendimento há ${formatWaiting(waitingMinutes(activeConversation, nowTick))}`"><i class="ri-alarm-warning-line me-1"></i>{{ alertLevelFor(activeConversation, alertSettings, nowTick) === 'green' ? 'Nova' : `Sem resposta há ${formatWaiting(waitingMinutes(activeConversation, nowTick))}` }}</span></template></p>
+                      <p class="text-muted text-truncate mb-0 conv-header-meta" :title="`Atribuído a: ${activeConversation.assigneeName || 'Não atribuído'} | Setor: ${activeConversation.departmentName || 'Sem setor'}`">Atribuído a: {{ activeConversation.assigneeName || 'Não atribuído' }} <span class="mx-1">|</span> Setor: {{ activeConversation.departmentName || 'Sem setor' }}<template v-if="alertLevelFor(activeConversation, alertSettings, nowTick)"><span class="mx-1">|</span><span class="badge alert-badge align-middle" :class="{ 'bg-success-subtle text-success border border-success-subtle': alertLevelFor(activeConversation, alertSettings, nowTick) === 'green', 'bg-warning-subtle text-warning border border-warning-subtle': alertLevelFor(activeConversation, alertSettings, nowTick) === 'yellow', 'bg-danger-subtle text-danger border border-danger-subtle': alertLevelFor(activeConversation, alertSettings, nowTick) === 'red' }" :title="alertLevelFor(activeConversation, alertSettings, nowTick) === 'green' ? 'Conversa nova aguardando resposta' : `Sem resposta do atendimento há ${formatWaiting(waitingMinutes(activeConversation, nowTick))}`"><i class="ri-alarm-warning-line me-1"></i>{{ alertLevelFor(activeConversation, alertSettings, nowTick) === 'green' ? 'Nova' : `Sem resposta há ${formatWaiting(waitingMinutes(activeConversation, nowTick))}` }}</span></template><template v-if="agentPresence"><span class="mx-1">|</span><span class="badge align-middle bg-info-subtle text-info border border-info-subtle" :title="agentPresence.state === 'recording' ? 'Outro atendente gravando áudio nesta conversa' : 'Outro atendente digitando nesta conversa'"><i class="ri-user-line me-1"></i>{{ agentPresence.userName }} {{ agentPresence.state === 'recording' ? 'gravando áudio...' : 'digitando...' }}</span></template></p>
                     </div>
                   </div>
                 </div>
@@ -1402,6 +1583,7 @@ onMounted(async () => {
                       <div class="ctext-wrap">
                         <div class="ctext-wrap-content">
                           <!-- mensagem citada (resposta) -->
+                          <div v-if="m.deleted" class="msg-deleted-label"><i class="ri-error-warning-line me-1"></i>Mensagem apagada</div>
                           <button v-if="replyQuote(m)" type="button" class="msg-quote" title="Ir para a mensagem original" @click="scrollToReplied(m)">
                             <span class="msg-quote-bar"></span>
                             <span class="msg-quote-body">
@@ -1410,7 +1592,7 @@ onMounted(async () => {
                             </span>
                           </button>
                           <!-- mídia -->
-                          <template v-if="!m.deleted && isMedia(m)">
+                          <template v-if="isMedia(m)">
                             <a v-if="m.waType === 'image' && mediaSrc(m)" :href="mediaSrc(m)" target="_blank" rel="noopener">
                               <img :src="mediaSrc(m)" alt="Foto" class="rounded mb-2" style="max-width:300px;width:100%;height:auto;display:block;">
                             </a>
@@ -1462,11 +1644,12 @@ onMounted(async () => {
                               <button class="btn btn-sm btn-light" @click="cancelEdit">Cancelar</button>
                             </div>
                           </template>
-                          <p v-else class="mb-0 msg-text" :class="{ 'fst-italic text-muted': m.deleted }">
-                            <span v-if="m.deleted || hasCaption(m)" class="msg-body"><i v-if="m.deleted" class="ri-error-warning-line me-1"></i><template v-for="(part, pi) in messageParts(m.text)" :key="pi"><mark v-if="part.match" class="msg-mark" :class="{ active: isActiveMatch(idx) }">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><span v-if="m.editedAt && !m.deleted" class="text-muted" style="font-size:11px;"> (editada)</span></span>
+                          <p v-else class="mb-0 msg-text">
+                            <span v-if="hasCaption(m) && m.text.trim() !== 'Mensagem apagada'" class="msg-body"><template v-for="(part, pi) in messageParts(m.text)" :key="pi"><mark v-if="part.match" class="msg-mark" :class="{ active: isActiveMatch(idx) }">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><span v-if="m.editedAt && !m.deleted" class="text-muted" style="font-size:11px;"> (editada)</span></span>
                             <span class="msg-time">
-                              <i v-if="m.pinned" class="ri-pushpin-line align-middle text-warning" title="Fixada"></i>{{ fmtMsgTime(m.timestamp) }}<i v-if="m.sender === 'agent' && m.externalStatus === 'read'" class="ri-check-double-line align-middle text-info ms-1"></i><i v-else-if="m.sender === 'agent'" class="ri-check-line align-middle ms-1"></i>
+                              <i v-if="m.pinned" class="ri-pushpin-line align-middle text-warning" title="Fixada"></i>{{ fmtMsgTime(m.timestamp) }}<i v-if="m.sender === 'agent' && m.externalStatus === 'failed'" class="ri-error-warning-line align-middle text-danger ms-1" :title="'Falha no envio' + (m.sendError ? ': ' + m.sendError : '')"></i><i v-else-if="m.sender === 'agent' && ['queued', 'pending', 'scheduled'].includes(m.externalStatus)" class="ri-time-line align-middle ms-1 opacity-75" title="Enviando..."></i><i v-else-if="m.sender === 'agent' && (m.externalStatus === 'read' || m.externalStatus === 'played')" class="ri-check-double-line align-middle text-info ms-1" title="Lida"></i><i v-else-if="m.sender === 'agent' && m.externalStatus === 'delivered'" class="ri-check-double-line align-middle ms-1 opacity-75" title="Entregue"></i><i v-else-if="m.sender === 'agent' && m.externalStatus === 'sent'" class="ri-check-line align-middle ms-1" title="Enviada"></i>
                             </span>
+                            <button v-if="m.sender === 'agent' && m.externalStatus === 'failed' && !m.deleted" type="button" class="msg-retry" :disabled="resendingId === m.id" :title="m.sendError || 'Falha no envio — clique para reenviar'" @click="resendMessage(m)"><span v-if="resendingId === m.id" class="spinner-border spinner-border-sm me-1" role="status"></span><i v-else class="ri-refresh-line me-1"></i>{{ resendingId === m.id ? 'Reenviando...' : 'Reenviar' }}</button>
                           </p>
                         </div>
                       </div>
@@ -1480,6 +1663,21 @@ onMounted(async () => {
                         <button v-if="!m.deleted && m.sender === 'agent'" type="button" class="btn btn-sm btn-light border py-0 px-1 text-danger" title="Apagar para todos" @click="deleteMsg(m)"><i class="ri-delete-bin-line"></i></button>
                         <div v-if="openReactionId === m.id" class="msg-reaction-picker" @click.stop>
                           <button v-for="emoji in REACTION_OPTIONS" :key="emoji" type="button" class="msg-reaction-opt" :class="{ current: m.reaction === emoji }" :title="m.reaction === emoji ? 'Remover reação' : 'Reagir com ' + emoji" @click="reactToMessage(m, emoji)">{{ emoji }}</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </li>
+                <li v-if="contactPresence" class="presence-li">
+                  <div class="conversation-list">
+                    <div class="chat-avatar">
+                      <span class="avatar-title rounded-circle bg-primary-subtle text-primary msg-avatar">{{ initials(activeConversation?.contactName) }}</span>
+                    </div>
+                    <div class="user-chat-content position-relative">
+                      <div class="ctext-wrap">
+                        <div class="ctext-wrap-content presence-bubble">
+                          <span v-if="contactPresence === 'typing'" class="typing-dots" title="Contato digitando..."><span></span><span></span><span></span></span>
+                          <span v-else class="presence-recording" title="Contato gravando áudio"><i class="ri-mic-line me-1"></i>gravando áudio...</span>
                         </div>
                       </div>
                     </div>
@@ -1568,7 +1766,7 @@ onMounted(async () => {
                   </button>
                 </div>
                 <div class="col">
-                  <input ref="composerInput" v-model="newMessage" type="text" class="form-control form-control-lg bg-light border-light" :placeholder="pendingMedia && pendingMedia.base64 ? 'Legenda (opcional)...' : 'Digite uma mensagem...'">
+                  <input ref="composerInput" v-model="newMessage" type="text" class="form-control form-control-lg bg-light border-light" :placeholder="pendingMedia && pendingMedia.base64 ? 'Legenda (opcional)...' : 'Digite uma mensagem...'" @input="onComposerInput">
                 </div>
                 <div class="col-auto">
                   <div class="chat-input-links ms-md-2 me-md-0">
@@ -1706,6 +1904,15 @@ onMounted(async () => {
                 </template>
               </div>
             </template>
+          </div>
+
+          <div class="p-3">
+            <h6 class="panel-section-title"><i class="ri-robot-line me-1"></i>Automação</h6>
+            <div class="form-check form-switch d-flex justify-content-between align-items-center ps-0 mb-0">
+              <label class="form-check-label" for="chatbotToggle">Atendimento por chatbot</label>
+              <input class="form-check-input flex-shrink-0" type="checkbox" role="switch" id="chatbotToggle" :checked="activeConversation.chatbot" @change="patchConversation({ chatbot: $event.target.checked })">
+            </div>
+            <p class="form-text mt-1 mb-0">Marca esta conversa para aparecer na aba Chatbot da lista.</p>
           </div>
 
         </div>

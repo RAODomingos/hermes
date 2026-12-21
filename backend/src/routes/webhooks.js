@@ -2,7 +2,9 @@ const express = require('express');
 const crypto = require('crypto');
 const { query } = require('../db');
 const { findConnectionByInbox, cacheStatus } = require('./settings');
-const { ingestOrkesioMessage, textForMessage, ensureMediaUrl, normalizeConn } = require('../services/whatsappSync');
+const { ingestOrkesioMessage, textForMessage, ensureMediaUrl, normalizeConn, findConversation } = require('../services/whatsappSync');
+const { setPresence, clearPresence } = require('../services/presenceStore');
+const { publish: publishRealtime } = require('../services/realtime');
 
 const router = express.Router();
 
@@ -64,12 +66,20 @@ async function findLocalMessage(connection, externalMessageId, trackId) {
   return rows[0] || null;
 }
 
-async function updateMessageStatus(connection, externalMessageId, status, trackId) {
-  if (!status) return;
+async function updateMessageStatus(connection, externalMessageId, status, trackId, errorText) {
+  if (!status) return null;
   const local = await findLocalMessage(connection, externalMessageId, trackId);
-  if (local) {
-    await query('UPDATE messages SET external_status = :st WHERE id = :id', { st: status, id: local.id });
+  if (!local) return null;
+  if (status === 'failed') {
+    await query('UPDATE messages SET external_status = :st, send_error = :err WHERE id = :id', {
+      st: status,
+      err: String(errorText || local.send_error || 'Falha no envio pelo WhatsApp').slice(0, 500),
+      id: local.id,
+    });
+  } else {
+    await query('UPDATE messages SET external_status = :st' + (status === 'sent' || status === 'delivered' || status === 'read' || status === 'played' ? ', send_error = NULL' : '') + ' WHERE id = :id', { st: status, id: local.id });
   }
+  return local;
 }
 
 // Evento message.updated: change = edited | deleted | pinned | unpinned | media_ready
@@ -79,7 +89,8 @@ async function applyMessageUpdated(connection, msg, change) {
   if (change === 'edited' && msg.text) {
     await query('UPDATE messages SET text = :text, edited_at = NOW() WHERE id = :id', { text: String(msg.text), id: local.id });
   } else if (change === 'deleted' || msg.deleted) {
-    await query("UPDATE messages SET deleted = 1, pinned = 0, pinned_until = NULL, text = 'Mensagem apagada', media_url = NULL WHERE id = :id", { id: local.id });
+    // Preserva texto/mídia no CRM (auditoria): só marca como apagada — a tela exibe selo vermelho + conteúdo.
+    await query('UPDATE messages SET deleted = 1, pinned = 0, pinned_until = NULL WHERE id = :id', { id: local.id });
   } else if (change === 'pinned' || (msg.pinned && change !== 'unpinned')) {
     await query('UPDATE messages SET pinned = 0, pinned_until = NULL WHERE conversation_id = :cid AND pinned = 1', { cid: local.conversation_id });
     await query('UPDATE messages SET pinned = 1, pinned_until = :until WHERE id = :id', { until: msg.pinned_until || null, id: local.id });
@@ -88,6 +99,7 @@ async function applyMessageUpdated(connection, msg, change) {
   } else if (change === 'media_ready' && msg.url) {
     await query('UPDATE messages SET media_url = :url, mime_type = COALESCE(:mime, mime_type) WHERE id = :id', { url: msg.url, mime: msg.mime_type || null, id: local.id });
   }
+  return local;
 }
 
 // Rota com corpo cru (express.raw) para a assinatura conferir byte a byte.
@@ -155,21 +167,39 @@ router.post('/orkesio', express.raw({ type: 'application/json', limit: '5mb' }),
       // Formato real: data.status + data.messages[] (docs: guia de envio).
       const items = Array.isArray(data.messages) ? data.messages : (data.message ? [data.message] : []);
       for (const item of items) {
-        await updateMessageStatus(connection, item.id, data.status || item.status, item.track_id);
+        const local = await updateMessageStatus(connection, item.id, data.status || item.status, item.track_id, item.error?.message || data.error?.message);
+        if (local?.conversation_id) publishRealtime('message.status', { conversationId: local.conversation_id, messageId: local.id });
       }
       return res.json({ ok: true });
     }
 
     if (eventType === 'message.failed') {
       const msg = data.message || {};
-      await updateMessageStatus(connection, msg.id, 'failed', msg.track_id);
+      const local = await updateMessageStatus(connection, msg.id, 'failed', msg.track_id, msg.error?.message || data.error?.message);
+      if (local?.conversation_id) publishRealtime('message.status', { conversationId: local.conversation_id, messageId: local.id });
+      return res.json({ ok: true });
+    }
+
+    if (eventType === 'chat.presence') {
+      // Contato digitando/gravando: guarda em memória por ~20s (a tela consulta via polling da presença).
+      const state = data.state || '';
+      const chatId = data.chat?.id || null;
+      if (chatId && (state === 'typing' || state === 'recording' || state === 'paused')) {
+        const conv = await findConversation(connection?.id, String(chatId)).catch(() => null);
+        if (conv) {
+          if (state === 'paused') clearPresence(conv.id);
+          else setPresence(conv.id, state, 20000);
+          publishRealtime('presence', { conversationId: conv.id, state });
+        }
+      }
       return res.json({ ok: true });
     }
 
     if (eventType === 'message.updated') {
       const msg = data.message || data;
       const change = data.change || msg.change || null;
-      await applyMessageUpdated(connection, msg, change);
+      const local = await applyMessageUpdated(connection, msg, change);
+      if (local?.conversation_id) publishRealtime('message.updated', { conversationId: local.conversation_id, messageId: local.id });
       return res.json({ ok: true });
     }
 
@@ -188,6 +218,7 @@ router.post('/orkesio', express.raw({ type: 'application/json', limit: '5mb' }),
             reaction: action === 'unreact' || !emoji ? null : emoji,
             id: local.id,
           });
+          publishRealtime('message.reaction', { conversationId: local.conversation_id, messageId: local.id });
         }
       }
       return res.json({ ok: true });
@@ -197,6 +228,10 @@ router.post('/orkesio', express.raw({ type: 'application/json', limit: '5mb' }),
       const msg = data.message || {};
       // history.* e outros não são balão; reaction/system também são filtrados em textForMessage
       const result = await ingestOrkesioMessage({ connection, msg, chat: data.chat || null });
+      if (result?.conversation?.id) {
+        clearPresence(result.conversation.id);
+        publishRealtime('message.created', { conversationId: result.conversation.id, messageId: result.messageId, sender: msg.direction === 'out' ? 'agent' : 'contact' });
+      }
       // Mídia recebida: busca o link (48h) em segundo plano p/ exibir no CRM.
       if (result?.isMedia && result.inserted && !msg.url) {
         void (async () => {

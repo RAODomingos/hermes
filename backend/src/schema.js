@@ -112,6 +112,7 @@ async function initSchema() {
     await ensureColumn('conversations', 'contact_avatar_url', "contact_avatar_url VARCHAR(500) NULL");
     await ensureColumn('conversations', 'customer_note', "customer_note TEXT NULL");
     await ensureColumn('conversations', 'tags', "tags TEXT NULL");
+    await ensureColumn('conversations', 'chatbot', "chatbot TINYINT(1) NOT NULL DEFAULT 0");
     await ensureColumn('whatsapp_connections', 'remote_name', "remote_name VARCHAR(120) NULL");
     await ensureColumn('whatsapp_connections', 'status', "status VARCHAR(30) NOT NULL DEFAULT 'disconnected'");
     await ensureColumn('whatsapp_connections', 'reason', "reason VARCHAR(60) NULL");
@@ -140,6 +141,7 @@ async function initSchema() {
     await ensureColumn('messages', 'reply_to_text', "reply_to_text VARCHAR(500) NULL");
     await ensureColumn('messages', 'reply_to_sender_name', "reply_to_sender_name VARCHAR(120) NULL");
     await ensureColumn('messages', 'contact_payload', "contact_payload TEXT NULL");
+    await ensureColumn('messages', 'send_error', "send_error VARCHAR(500) NULL");
 
     // --- Atendimento: política de conversa por setor/departamento (null = padrão global) ---
     await ensureColumn('departments', 'session_mode', "session_mode VARCHAR(20) NULL");

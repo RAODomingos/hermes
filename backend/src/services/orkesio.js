@@ -204,6 +204,13 @@ async function getChatPicture(conn, { chat_id, size = 'preview', force = false }
   });
 }
 
+// POST /chats/presence {chat_id, state: typing|recording|paused, duration_ms} -> 202 sem corpo
+async function sendChatPresence(conn, { chat_id, state, duration_ms } = {}) {
+  const body = { chat_id: String(chat_id), state };
+  if (duration_ms) body.duration_ms = Number(duration_ms);
+  return inboxRequest(conn, '/chats/presence', { method: 'POST', body });
+}
+
 async function listMessages(conn, { chat_id, limit = 50, cursor, after, category = 'conversation' } = {}) {
   return inboxRequest(conn, '/messages', { method: 'GET', query: { chat_id, limit, cursor, after, category } });
 }
@@ -251,6 +258,7 @@ module.exports = {
   listChats,
   listMessages,
   getChatPicture,
+  sendChatPresence,
   createWebhook,
   listWebhooks,
   WEBHOOK_EVENTS,

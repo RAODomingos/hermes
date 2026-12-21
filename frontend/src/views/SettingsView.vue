@@ -22,6 +22,11 @@ const error = ref('');
 // Alertas (aba Geral): som ao receber + tempos sem resposta (amarelo/vermelho)
 const alertForm = ref({ ...alertSettings.value });
 const savingAlerts = ref(false);
+const notifPerm = ref(typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
+async function requestNotifications() {
+  if (typeof Notification === 'undefined') return;
+  notifPerm.value = await Notification.requestPermission();
+}
 async function saveAlerts() {
   const yellow = Math.round(Number(alertForm.value.yellowAfterMinutes));
   const red = Math.round(Number(alertForm.value.redAfterMinutes));
@@ -366,6 +371,13 @@ onMounted(loadAll);
             <input v-model="alertForm.soundEnabled" type="checkbox" class="form-check-input" id="alertSoundEnabled">
             <label class="form-check-label" for="alertSoundEnabled">Tocar som quando o cliente enviar mensagem</label>
             <div class="form-text">Vale em qualquer tela do sistema (a aba precisa estar aberta; o navegador pode exigir uma primeira interação com a página).</div>
+          </div>
+
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-4">
+            <button type="button" class="btn btn-light" :disabled="notifPerm !== 'default'" @click="requestNotifications"><i class="ri-notification-3-line me-1"></i>Permitir notificações do navegador</button>
+            <span v-if="notifPerm === 'granted'" class="small text-success">Ativadas — você será avisado mesmo com a aba em segundo plano.</span>
+            <span v-else-if="notifPerm === 'denied'" class="small text-danger">Bloqueadas no navegador. Libere nas permissões do site para receber os avisos.</span>
+            <span v-else-if="notifPerm === 'unsupported'" class="small text-muted">Este navegador não suporta notificações.</span>
           </div>
 
           <div class="row g-3 align-items-end mb-3">
